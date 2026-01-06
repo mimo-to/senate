@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { Save, RefreshCw, Filter, Loader2, Info } from 'lucide-react';
+import { RefreshCw, Info, Check } from 'lucide-react';
 import Link from 'next/link';
 
 interface Model {
@@ -13,6 +13,8 @@ interface Model {
     };
 }
 
+const MAX_MODELS = 5;
+
 export default function ModelsPage() {
     const [models, setModels] = useState<Model[]>([]);
     const [filteredModels, setFilteredModels] = useState<Model[]>([]);
@@ -20,11 +22,8 @@ export default function ModelsPage() {
     const [error, setError] = useState('');
     const [filter, setFilter] = useState<'all' | 'free' | 'paid'>('all');
 
-    // Phase 2: Simple selection state for now, preserved in session?
-    // Let's just use local state for this page demo, as Chat page calls backend directly.
-    // Actually, implementation plan says Chat page needs to know the model.
-    // We'll save selection to sessionStorage too for Phase 2 simplicity.
-    const [selectedModel, setSelectedModel] = useState('');
+    // Phase 3: Multi-select
+    const [selectedModels, setSelectedModels] = useState<string[]>([]);
 
     const fetchModels = async () => {
         const key = sessionStorage.getItem('senate_openrouter_key');
@@ -53,11 +52,6 @@ export default function ModelsPage() {
             setModels(allModels);
             applyFilter(allModels, filter);
 
-            // Auto-select first if none selected
-            if (!selectedModel && allModels.length > 0) {
-                setSelectedModel(allModels[0].id);
-            }
-
         } catch (err: any) {
             setError(err.message);
         } finally {
@@ -69,7 +63,6 @@ export default function ModelsPage() {
         if (type === 'all') {
             setFilteredModels(list);
         } else if (type === 'free') {
-            // Logic: pricing prompt and completion == "0"
             setFilteredModels(list.filter(m =>
                 Number(m.pricing.prompt) === 0 && Number(m.pricing.completion) === 0
             ));
@@ -84,24 +77,47 @@ export default function ModelsPage() {
         applyFilter(models, filter);
     }, [filter, models]);
 
-    // Load selection
+    // Load selection from storage
     useEffect(() => {
-        const saved = sessionStorage.getItem('senate_selected_model');
-        if (saved) setSelectedModel(saved);
+        const saved = sessionStorage.getItem('senate_selected_models');
+        if (saved) {
+            try {
+                const parsed = JSON.parse(saved);
+                if (Array.isArray(parsed)) setSelectedModels(parsed);
+            } catch (e) { }
+        }
     }, []);
 
-    const handleSelect = (id: string) => {
-        setSelectedModel(id);
-        sessionStorage.setItem('senate_selected_model', id);
+    const toggleSelect = (id: string) => {
+        let newSelection = [...selectedModels];
+        if (newSelection.includes(id)) {
+            newSelection = newSelection.filter(m => m !== id);
+        } else {
+            if (newSelection.length >= MAX_MODELS) {
+                // Cannot select more
+                return;
+            }
+            newSelection.push(id);
+        }
+        setSelectedModels(newSelection);
+        sessionStorage.setItem('senate_selected_models', JSON.stringify(newSelection));
     };
 
     return (
-        <div className="max-w-4xl mx-auto space-y-8">
-            <div>
-                <h2 className="text-2xl font-bold text-gray-900 dark:text-white">Model Configuration</h2>
-                <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                    Select a model for the council.
-                </p>
+        <div className="max-w-6xl mx-auto space-y-8">
+            <div className="flex justify-between items-end">
+                <div>
+                    <h2 className="text-2xl font-bold text-gray-900 dark:text-white">The Council Configuration</h2>
+                    <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                        Select up to 5 models to form your reasoning council.
+                    </p>
+                </div>
+                <div className="text-right">
+                    <span className={`text-lg font-bold ${selectedModels.length === MAX_MODELS ? 'text-orange-600' : 'text-indigo-600'}`}>
+                        {selectedModels.length} / {MAX_MODELS}
+                    </span>
+                    <span className="text-sm text-gray-500 ml-2">Selected</span>
+                </div>
             </div>
 
             {error && (
@@ -123,7 +139,7 @@ export default function ModelsPage() {
                 </div>
             )}
 
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between sticky top-0 bg-gray-50 dark:bg-gray-900 z-10 py-4 border-b border-gray-200 dark:border-gray-800">
                 <div className="flex items-center space-x-2">
                     <button
                         onClick={() => setFilter('all')}
@@ -148,7 +164,7 @@ export default function ModelsPage() {
                     onClick={fetchModels}
                     className="inline-flex items-center rounded-md bg-white px-3 py-2 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 hover:bg-gray-50 dark:bg-gray-700 dark:text-white dark:ring-gray-600"
                 >
-                    {loading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
+                    {loading ? <RefreshCw className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
                     Fetch Models
                 </button>
             </div>
@@ -160,24 +176,42 @@ export default function ModelsPage() {
                     </div>
                 )}
 
-                {filteredModels.map((model) => (
-                    <div
-                        key={model.id}
-                        onClick={() => handleSelect(model.id)}
-                        className={`cursor-pointer relative flex flex-col items-start space-y-2 rounded-lg border p-4 shadow-sm focus-within:ring-2 focus-within:ring-indigo-500 hover:border-gray-400 ${selectedModel === model.id
-                                ? 'border-indigo-600 ring-1 ring-indigo-600 bg-indigo-50 dark:bg-indigo-900/20'
-                                : 'border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800'
-                            }`}
-                    >
-                        <div className="w-full flex justify-between items-start">
-                            <p className="text-sm font-bold text-gray-900 dark:text-white break-all">{model.name}</p>
-                            {(Number(model.pricing.prompt) === 0 && Number(model.pricing.completion) === 0) && (
-                                <span className="inline-flex items-center rounded-full bg-green-50 px-2 py-1 text-xs font-medium text-green-700 ring-1 ring-inset ring-green-600/20">Free</span>
+                {filteredModels.map((model) => {
+                    const isSelected = selectedModels.includes(model.id);
+                    const isFree = Number(model.pricing.prompt) === 0 && Number(model.pricing.completion) === 0;
+
+                    return (
+                        <div
+                            key={model.id}
+                            onClick={() => toggleSelect(model.id)}
+                            className={`cursor-pointer relative flex flex-col justify-between rounded-lg border p-4 shadow-sm transition-all ${isSelected
+                                    ? 'border-indigo-600 ring-2 ring-indigo-600 bg-indigo-50 dark:bg-indigo-900/20'
+                                    : 'border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 hover:border-gray-400'
+                                } ${!isSelected && selectedModels.length >= MAX_MODELS ? 'opacity-50 cursor-not-allowed' : ''}`}
+                        >
+                            {isSelected && (
+                                <div className="absolute top-2 right-2 bg-indigo-600 rounded-full p-1">
+                                    <Check className="h-3 w-3 text-white" />
+                                </div>
                             )}
+
+                            <div className="w-full">
+                                <div className="flex items-center space-x-2">
+                                    <p className="text-sm font-bold text-gray-900 dark:text-white break-all flex-1">{model.name}</p>
+                                </div>
+                                <p className="text-xs text-gray-500 dark:text-gray-400 break-all mt-1">{model.id}</p>
+                            </div>
+
+                            <div className="mt-4 flex items-center justify-between">
+                                {isFree ? (
+                                    <span className="inline-flex items-center rounded-full bg-green-50 px-2 py-1 text-xs font-medium text-green-700 ring-1 ring-inset ring-green-600/20">Free</span>
+                                ) : (
+                                    <span className="inline-flex items-center rounded-full bg-gray-100 px-2 py-1 text-xs font-medium text-gray-600">Paid</span>
+                                )}
+                            </div>
                         </div>
-                        <p className="text-xs text-gray-500 dark:text-gray-400 break-all">{model.id}</p>
-                    </div>
-                ))}
+                    );
+                })}
             </div>
         </div>
     );

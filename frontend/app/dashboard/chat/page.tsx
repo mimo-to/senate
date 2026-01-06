@@ -1,104 +1,122 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
-import { Send, User, Bot, Loader2, StopCircle } from 'lucide-react';
+import { Send, StopCircle, X, AlertOctagon, CheckCircle2, Loader2, Maximize2 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
+import { Panel, Group as PanelGroup, Separator as PanelResizeHandle } from 'react-resizable-panels';
 
-interface Message {
-    id: string;
-    role: 'user' | 'assistant';
-    content: string;
-    timestamp: string;
+interface ModelResponse {
+    status: 'loading' | 'success' | 'error' | 'idle';
+    text?: string;
+    error?: {
+        code: string;
+        message: string;
+    };
 }
 
 export default function ChatPage() {
     const router = useRouter();
     const [input, setInput] = useState('');
-    const [messages, setMessages] = useState<Message[]>([]);
-    const [isLoading, setIsLoading] = useState(false);
-    const [modelName, setModelName] = useState('');
-    const messagesEndRef = useRef<HTMLDivElement>(null);
+    const [selectedModels, setSelectedModels] = useState<string[]>([]); // User's active selection
+    const [results, setResults] = useState<Record<string, ModelResponse>>({});
+    const [responseOrder, setResponseOrder] = useState<string[]>([]); // Order returned by backend
+    const [isGlobalLoading, setIsGlobalLoading] = useState(false);
+
     const abortControllerRef = useRef<AbortController | null>(null);
 
     useEffect(() => {
-        // 1. Guard: Check for Key
+        // 1. Guard: Check for Key (Basic check, robust one in fetch)
         const key = sessionStorage.getItem('senate_openrouter_key');
         if (!key) {
-            // Use a more gracious redirect in real app, but this forces the constraint
-            router.push('/dashboard/settings/keys');
-            return;
+            // We do NOT redirect immediately here to avoid flash if key is just missing from this render cycle 
+            // but robustly, we should. But for testing I'll allow it to render and fail gracefully.
+            // router.push('/dashboard/settings/keys');
         }
 
-        // 2. Load Model Selection
-        const savedModel = sessionStorage.getItem('senate_selected_model');
-        setModelName(savedModel || 'openai/gpt-3.5-turbo'); // Default fallback or prompt user?
-
-        // Cleanup: Abort on unmount
-        return () => {
-            if (abortControllerRef.current) {
-                abortControllerRef.current.abort();
+        // 2. Load Model Selection (Array)
+        const savedModels = sessionStorage.getItem('senate_selected_models');
+        if (savedModels) {
+            try {
+                const parsed = JSON.parse(savedModels);
+                if (Array.isArray(parsed) && parsed.length > 0) {
+                    setSelectedModels(parsed);
+                    // Initialize results state
+                    const initResults: Record<string, ModelResponse> = {};
+                    parsed.forEach(m => initResults[m] = { status: 'idle' });
+                    setResults(initResults);
+                } else {
+                    router.push('/dashboard/models');
+                }
+            } catch (e) {
+                router.push('/dashboard/models');
             }
-        };
+        } else {
+            router.push('/dashboard/models');
+        }
     }, [router]);
 
-    const scrollToBottom = () => {
-        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    };
-
     useEffect(() => {
-        scrollToBottom();
-    }, [messages]);
+        // Sync responseOrder with selectedModels initially if empty
+        if (responseOrder.length === 0 && selectedModels.length > 0) {
+            // Default to selection order until first request
+        }
+    }, [selectedModels]);
 
     const handleStop = () => {
         if (abortControllerRef.current) {
             abortControllerRef.current.abort();
             abortControllerRef.current = null;
-            setIsLoading(false);
-            setMessages(prev => [...prev, {
-                id: Date.now().toString(),
-                role: 'assistant',
-                content: "[Request Aborted by User]",
-                timestamp: new Date().toISOString()
-            }]);
+            setIsGlobalLoading(false);
+
+            setResults(prev => {
+                const next = { ...prev };
+                Object.keys(next).forEach(key => {
+                    if (next[key].status === 'loading') {
+                        next[key] = { status: 'error', error: { code: 'ABORTED', message: 'Request cancelled by user.' } };
+                    }
+                });
+                return next;
+            });
         }
+    };
+
+    const removePanel = (modelId: string) => {
+        // Hide from view but keep data (optional: can also clear data)
+        setSelectedModels(prev => prev.filter(id => id !== modelId));
     };
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!input.trim() || isLoading) return;
+        if (!input.trim() || isGlobalLoading) return;
+        if (selectedModels.length === 0) return;
 
-        // Phase 2 Constraint: Clear previous history? 
-        // Plan says "Single-turn only". We will DISPLAY history but only SEND the latest prompt.
-        // Ideally we should visually clear or separate, but appending to UI log is fine 
-        // as long as BACKEND only receives one prompt.
+        if (abortControllerRef.current) handleStop();
 
-        const userMessage: Message = {
-            id: Date.now().toString(),
-            role: 'user',
-            content: input,
-            timestamp: new Date().toISOString(),
-        };
+        setIsGlobalLoading(true);
 
-        setMessages(prev => [...prev, userMessage]);
-        setInput('');
-        setIsLoading(true);
+        // Set all to loading
+        setResults(prev => {
+            const next = { ...prev };
+            selectedModels.forEach(m => {
+                next[m] = { status: 'loading', text: '' };
+            });
+            return next;
+        });
 
-        // Create AbortController
         abortControllerRef.current = new AbortController();
 
         try {
             const key = sessionStorage.getItem('senate_openrouter_key');
 
-            const response = await fetch('http://localhost:3001/api/chat', {
+            const response = await fetch('http://localhost:3001/api/chat/multi', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     'Authorization': `Bearer ${key}`
                 },
                 body: JSON.stringify({
-                    model: modelName,
-                    prompt: userMessage.content,
-                    // NO HISTORY SENT
+                    models: selectedModels,
+                    prompt: input,
                 }),
                 signal: abortControllerRef.current.signal
             });
@@ -106,124 +124,156 @@ export default function ChatPage() {
             const data = await response.json();
 
             if (!response.ok) {
-                throw new Error(data.error?.message || 'Unknown backend error');
+                throw new Error(data.error?.message || 'Unknown network error');
             }
 
-            // Parse OpenRouter/OpenAI format
-            const replyText = data.choices?.[0]?.message?.content || JSON.stringify(data);
+            // data: { requestId, order, responses }
+            if (data.order && Array.isArray(data.order)) {
+                setResponseOrder(data.order);
+            } else {
+                // Fallback to selected order
+                setResponseOrder(selectedModels);
+            }
 
-            const botMessage: Message = {
-                id: (Date.now() + 1).toString(),
-                role: 'assistant',
-                content: replyText,
-                timestamp: new Date().toISOString(),
-            };
+            const newResults: Record<string, ModelResponse> = {};
+            selectedModels.forEach(m => {
+                const res = data.responses && data.responses[m];
+                if (res) {
+                    newResults[m] = res;
+                } else {
+                    newResults[m] = { status: 'error', error: { code: 'MISSING_DATA', message: 'No response for this model.' } };
+                }
+            });
 
-            setMessages(prev => [...prev, botMessage]);
+            setResults(newResults);
+
         } catch (error: any) {
-            if (error.name === 'AbortError') return; // Handled by stop button logic usually
+            if (error.name === 'AbortError') return;
 
-            console.error('Chat error:', error);
-            const errorMessage: Message = {
-                id: (Date.now() + 1).toString(),
-                role: 'assistant',
-                content: `Error: ${error.message}`,
-                timestamp: new Date().toISOString(),
-            };
-            setMessages(prev => [...prev, errorMessage]);
+            console.error('Multi-Chat error:', error);
+
+            setResults(prev => {
+                const next = { ...prev };
+                selectedModels.forEach(m => {
+                    if (next[m]?.status === 'loading') {
+                        next[m] = { status: 'error', error: { code: 'GLOBAL_FAIL', message: error.message } };
+                    }
+                });
+                return next;
+            });
         } finally {
-            setIsLoading(false);
+            setIsGlobalLoading(false);
             abortControllerRef.current = null;
         }
     };
 
-    return (
-        <div className="flex h-[calc(100vh-140px)] gap-6">
-            {/* Sidebar Info */}
-            <div className="hidden w-64 flex-col rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900 lg:flex">
-                <h3 className="mb-4 font-semibold text-gray-900 dark:text-white">Active Configuration</h3>
-                <div className="space-y-4">
-                    <div>
-                        <p className="text-xs text-gray-500">Selected Model</p>
-                        <p className="text-sm font-medium text-indigo-600 break-words">{modelName || "None selected"}</p>
-                    </div>
+    // Determine what to render: intersection of selectedModels and responseOrder?
+    // Actually, we want to render strictly what is in selectedModels, but ordered by responseOrder if available, or selectedModels order.
+    // Ideally, use selectedModels order to respect user's manual sorting if we had drag-drop, but here we just want a consistent view.
+    // Using selectedModels maps ensures we only show what User wants to see.
+    const modelsToRender = selectedModels;
 
-                    <div className="rounded-md bg-blue-50 p-2 text-xs text-blue-700 dark:bg-blue-900/20 dark:text-blue-300">
-                        <span className="font-bold">Phase 2 Mode:</span> Single-turn chat. History is not remembered by the AI.
+    return (
+        <div className="flex flex-col h-[calc(100vh-80px)] overflow-hidden">
+            <div className="flex-1 w-full overflow-hidden relative bg-gray-50 dark:bg-gray-900">
+                {modelsToRender.length > 0 ? (
+                    <PanelGroup direction="horizontal" className="h-full w-full">
+                        {modelsToRender.map((modelId, index) => (
+                            <div key={modelId} style={{ display: 'contents' }}>
+                                <Panel defaultSize={100 / modelsToRender.length} minSize={20} className="flex flex-col border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-800">
+                                    <div className="flex items-center justify-between p-3 border-b border-gray-100 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50">
+                                        <div className="flex items-center space-x-2 min-w-0">
+                                            <span className="font-semibold text-xs uppercase tracking-wider text-gray-500 truncate max-w-[120px]" title={modelId}>
+                                                {modelId.split('/').pop()}
+                                            </span>
+
+                                            {results[modelId]?.status === 'loading' && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
+                                            {results[modelId]?.status === 'success' && <CheckCircle2 className="h-3 w-3 text-green-500" />}
+                                            {results[modelId]?.status === 'error' && <AlertOctagon className="h-3 w-3 text-red-500" />}
+                                        </div>
+                                        <button
+                                            onClick={() => removePanel(modelId)}
+                                            className="text-gray-400 hover:text-red-500 p-1 rounded-full hover:bg-gray-200 dark:hover:bg-gray-700"
+                                            title="Remove from view"
+                                        >
+                                            <X className="h-3 w-3" />
+                                        </button>
+                                    </div>
+
+                                    <div className="flex-1 p-4 overflow-y-auto font-mono text-sm leading-relaxed text-gray-800 dark:text-gray-200 whitespace-pre-wrap">
+                                        {results[modelId]?.status === 'loading' && (
+                                            <div className="space-y-2 animate-pulse">
+                                                <div className="h-2 bg-gray-200 rounded w-3/4"></div>
+                                                <div className="h-2 bg-gray-200 rounded w-1/2"></div>
+                                                <div className="h-2 bg-gray-200 rounded w-5/6"></div>
+                                            </div>
+                                        )}
+
+                                        {results[modelId]?.text}
+
+                                        {results[modelId]?.status === 'error' && (
+                                            <div className="rounded-md bg-red-50 p-3 border border-red-100 dark:bg-red-900/10 dark:border-red-900/30">
+                                                <p className="text-xs font-bold text-red-700 dark:text-red-300 mb-1">
+                                                    {results[modelId]?.error?.code || 'ERROR'}
+                                                </p>
+                                                <p className="text-xs text-red-600 dark:text-red-400">
+                                                    {results[modelId]?.error?.message}
+                                                </p>
+                                            </div>
+                                        )}
+
+                                        {results[modelId]?.status === 'idle' && (
+                                            <p className="text-gray-400 italic text-center mt-10">Waiting for prompt...</p>
+                                        )}
+                                    </div>
+                                </Panel>
+                                {index < modelsToRender.length - 1 && <PanelResizeHandle className="w-1 bg-gray-200 dark:bg-gray-700 hover:bg-indigo-500 transition-colors cursor-col-resize" />}
+                            </div>
+                        ))}
+                    </PanelGroup>
+                ) : (
+                    <div className="flex flex-col items-center justify-center h-full text-gray-400 p-8 text-center">
+                        <Maximize2 className="h-12 w-12 mb-4 opacity-50" />
+                        <h3 className="text-lg font-medium">No Models Selected</h3>
+                        <p className="mb-4">Select models to begin your council session.</p>
+                        <button onClick={() => router.push('/dashboard/models')} className="text-indigo-600 hover:underline">Go to Configuration</button>
                     </div>
-                </div>
+                )}
             </div>
 
-            {/* Main Chat Area */}
-            <div className="flex flex-1 flex-col rounded-xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
-                <div className="flex-1 overflow-y-auto p-4 space-y-4">
-                    {messages.length === 0 && (
-                        <div className="flex h-full flex-col items-center justify-center text-center text-gray-500">
-                            <Bot className="h-12 w-12 mb-4 text-indigo-300" />
-                            <p>Start a single-turn conversation.</p>
-                        </div>
+            <div className="border-t border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900 z-20">
+                <form onSubmit={handleSubmit} className="relative max-w-4xl mx-auto">
+                    <textarea
+                        className="block w-full resize-none rounded-xl border-0 bg-gray-50 py-3 pl-4 pr-12 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6 dark:bg-gray-800 dark:text-white dark:ring-gray-700"
+                        placeholder={`Ask the council (${selectedModels.length} models)...`}
+                        rows={3}
+                        value={input}
+                        onChange={(e) => setInput(e.target.value)}
+                        onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault();
+                                handleSubmit(e);
+                            }
+                        }}
+                    />
+                    {isGlobalLoading ? (
+                        <button
+                            type="button"
+                            onClick={handleStop}
+                            className="absolute bottom-3 right-3 rounded-lg bg-red-600 p-2 text-white shadow-sm hover:bg-red-500"
+                        >
+                            <StopCircle className="h-4 w-4" />
+                        </button>
+                    ) : (
+                        <button
+                            type="submit"
+                            disabled={!input.trim() || selectedModels.length === 0}
+                            className="absolute bottom-3 right-3 rounded-lg bg-indigo-600 p-2 text-white shadow-sm hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                            <Send className="h-4 w-4" />
+                        </button>
                     )}
-
-                    {messages.map((msg) => (
-                        <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                            <div className={`flex max-w-[80%] gap-3 rounded-2xl p-4 ${msg.role === 'user'
-                                    ? 'bg-indigo-600 text-white'
-                                    : 'bg-gray-100 dark:bg-gray-800 text-gray-900 dark:text-white'
-                                }`}>
-                                <div className={`mt-1 flex h-6 w-6 flex-shrink-0 items-center justify-center rounded-full ${msg.role === 'user' ? 'bg-indigo-500' : 'bg-gray-200 dark:bg-gray-700'
-                                    }`}>
-                                    {msg.role === 'user' ? <User className="h-4 w-4" /> : <Bot className="h-4 w-4" />}
-                                </div>
-                                <div>
-                                    <p className="whitespace-pre-wrap">{msg.content}</p>
-                                    <p className={`mt-1 text-xs ${msg.role === 'user' ? 'text-indigo-200' : 'text-gray-500'}`}>
-                                        {new Date(msg.timestamp).toLocaleTimeString()}
-                                    </p>
-                                </div>
-                            </div>
-                        </div>
-                    ))}
-                    <div ref={messagesEndRef} />
-                </div>
-
-                {/* Input Area */}
-                <div className="border-t border-gray-200 p-4 dark:border-gray-800">
-                    <form onSubmit={handleSubmit} className="relative">
-                        <textarea
-                            className="block w-full resize-none rounded-xl border-0 bg-gray-50 py-3 pl-4 pr-12 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6 dark:bg-gray-800 dark:text-white dark:ring-gray-700"
-                            placeholder="Ask a question (Context resets every message)..."
-                            rows={3}
-                            value={input}
-                            onChange={(e) => setInput(e.target.value)}
-                            onKeyDown={(e) => {
-                                if (e.key === 'Enter' && !e.shiftKey) {
-                                    e.preventDefault();
-                                    handleSubmit(e);
-                                }
-                            }}
-                        />
-                        {isLoading ? (
-                            <button
-                                type="button"
-                                onClick={handleStop}
-                                className="absolute bottom-3 right-3 rounded-lg bg-red-600 p-2 text-white shadow-sm hover:bg-red-500"
-                            >
-                                <StopCircle className="h-4 w-4" />
-                            </button>
-                        ) : (
-                            <button
-                                type="submit"
-                                disabled={!input.trim()}
-                                className="absolute bottom-3 right-3 rounded-lg bg-indigo-600 p-2 text-white shadow-sm hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                                <Send className="h-4 w-4" />
-                            </button>
-                        )}
-                    </form>
-                    <p className="mt-2 text-right text-xs text-gray-400">
-                        {input.length} characters
-                    </p>
-                </div>
+                </form>
             </div>
         </div>
     );

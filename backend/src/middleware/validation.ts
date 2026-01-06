@@ -1,18 +1,18 @@
 import { Request, Response, NextFunction } from 'express';
 import { CONFIG } from '../config';
 
-// In-memory rate limit store (IP -> { count, startTime })
+// In-memory rate limit store
 const rateLimitStore: Record<string, { count: number; startTime: number }> = {};
 
 export const requestLogger = (req: Request, res: Response, next: NextFunction) => {
-    // Redact API Key from logs
     const headers = { ...req.headers };
     if (headers.authorization) {
         headers.authorization = 'Bearer [REDACTED]';
     }
     console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`, {
         headers: headers,
-        body: req.body // Body logging might need redaction if it containedsensitive info, but prompt is okay for now
+        // Avoid logging large bodies or prompts if sensitive, but structure is fine
+        bodyKeys: Object.keys(req.body || {})
     });
     next();
 };
@@ -32,21 +32,41 @@ export const validateChatRequest = (req: Request, res: Response, next: NextFunct
     }
 
     // 3. Body Validation
-    const { model, prompt, history } = req.body;
+    const { model, models, prompt, history, scoring, ranking, evaluation } = req.body;
 
-    if (history) {
-        res.status(400).json({ error: { code: 'PHASE_BOUNDARY_VIOLATION', message: 'Multi-turn chat history is not allowed in this phase.' } });
+    // Phase Boundary Guards
+    if (history || scoring || ranking || evaluation) {
+        res.status(400).json({ error: { code: 'PHASE_BOUNDARY_VIOLATION', message: 'Advanced logic (history, scoring, ranking) is not allowed in this phase.' } });
         return;
     }
 
-    if (!model || typeof model !== 'string') {
-        res.status(400).json({ error: { code: 'INVALID_MODEL', message: 'Model ID is required and must be a string' } });
-        return;
-    }
-
+    // Common Prompt Check
     if (!prompt || typeof prompt !== 'string' || prompt.trim().length === 0) {
         res.status(400).json({ error: { code: 'INVALID_PROMPT', message: 'Prompt is required and must be a non-empty string' } });
         return;
+    }
+
+    // Route-specific checks
+    if (req.path === '/api/chat/multi') {
+        if (!Array.isArray(models)) {
+            res.status(400).json({ error: { code: 'INVALID_MODELS', message: 'Models must be an array for multi-chat endpoint.' } });
+            return;
+        }
+        if (models.length === 0 || models.length > CONFIG.MAX_CONCURRENT_MODELS) {
+            res.status(400).json({ error: { code: 'INVALID_MODEL_COUNT', message: `Models array must have between 1 and ${CONFIG.MAX_CONCURRENT_MODELS} items.` } });
+            return;
+        }
+        // Check entries
+        if (!models.every(m => typeof m === 'string')) {
+            res.status(400).json({ error: { code: 'INVALID_MODEL_ID', message: 'All model items must be strings.' } });
+            return;
+        }
+    } else {
+        // Single chat
+        if (!model || typeof model !== 'string') {
+            res.status(400).json({ error: { code: 'INVALID_MODEL', message: 'Model ID is required and must be a string' } });
+            return;
+        }
     }
 
     next();
@@ -61,7 +81,6 @@ export const rateLimiter = (req: Request, res: Response, next: NextFunction) => 
     } else {
         const data = rateLimitStore[ip];
         if (now - data.startTime > CONFIG.RATE_LIMIT_WINDOW_MS) {
-            // Reset window
             data.count = 1;
             data.startTime = now;
         } else {

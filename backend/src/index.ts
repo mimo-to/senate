@@ -4,7 +4,7 @@ import dotenv from 'dotenv';
 import axios from 'axios';
 import { CONFIG } from './config';
 import { requestLogger, validateChatRequest, rateLimiter } from './middleware/validation';
-import { ApiError } from './types';
+import { ApiError, MultiChatResponse, ModelResponse, ErrorCode } from './types';
 
 dotenv.config();
 
@@ -15,11 +15,9 @@ app.use(cors());
 app.use(express.json());
 app.use(requestLogger);
 
-// In-memory model cache
 let modelCache: any[] | null = null;
 let modelCacheTimestamp = 0;
 
-// Helper to get models
 const fetchModels = async (apiKey: string) => {
   const now = Date.now();
   if (modelCache && (now - modelCacheTimestamp < CONFIG.MODEL_CACHE_TTL_MS)) {
@@ -34,12 +32,6 @@ const fetchModels = async (apiKey: string) => {
         'X-Title': CONFIG.APP_NAME,
       }
     });
-
-    // Filter logic: This is a simplification. OpenRouter returns 'pricing' object.
-    // We pass raw data to frontend for now, or simplistic filtering.
-    // Let's pass the raw list and let frontend or this layer filter. 
-    // Optimization: Filter here to save bandwidth if list is huge.
-
     modelCache = response.data.data;
     modelCacheTimestamp = now;
     return modelCache;
@@ -49,7 +41,6 @@ const fetchModels = async (apiKey: string) => {
   }
 };
 
-// GET /api/models
 app.get('/api/models', rateLimiter, async (req: Request, res: Response) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -66,7 +57,6 @@ app.get('/api/models', rateLimiter, async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/chat
 app.post('/api/chat', rateLimiter, validateChatRequest, async (req: Request, res: Response) => {
   const { model, prompt } = req.body;
   const apiKey = req.headers.authorization?.split(' ')[1];
@@ -76,7 +66,7 @@ app.post('/api/chat', rateLimiter, validateChatRequest, async (req: Request, res
       `${CONFIG.OPENROUTER_BASE_URL}/chat/completions`,
       {
         model: model,
-        messages: [{ role: 'user', content: prompt }], // Phase 2: Single-turn only
+        messages: [{ role: 'user', content: prompt }],
       },
       {
         headers: {
@@ -85,11 +75,9 @@ app.post('/api/chat', rateLimiter, validateChatRequest, async (req: Request, res
           'X-Title': CONFIG.APP_NAME,
           'Content-Type': 'application/json',
         },
-        timeout: CONFIG.TIMEOUT_MS, // 30s timeout
+        timeout: CONFIG.TIMEOUT_MS,
       }
     );
-
-    // Return raw response as requested
     res.json(response.data);
 
   } catch (error: any) {
@@ -105,9 +93,93 @@ app.post('/api/chat', rateLimiter, validateChatRequest, async (req: Request, res
         return;
       }
     }
-    console.error('Chat error:', error);
     res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred' } });
   }
+});
+
+// PHASE 3: Multi-Model Chat
+app.post('/api/chat/multi', rateLimiter, validateChatRequest, async (req: Request, res: Response) => {
+  const { models, prompt } = req.body as { models: string[], prompt: string };
+  const apiKey = req.headers.authorization?.split(' ')[1];
+  const requestId = crypto.randomUUID(); // Requires Node 19+ or polyfill. If <19, use legacy. Assuming modern Node per instructions.
+
+  // Validation: Max 5 models (Reinforced)
+  if (models.length > 5) {
+    res.status(400).json({ error: { code: ErrorCode.INVALID_REQUEST, message: 'Max 5 models allowed' } });
+    return;
+  }
+
+  // Phase Boundary: Reject multi-turn arrays (Payload already guarded by validateChatRequest type check primarily, but logic here ensures strict single-turn)
+  // (req.body.prompt is string, so we are safe from array injection)
+
+  const promises = models.map(async (modelId): Promise<{ id: string, result: ModelResponse }> => {
+    try {
+      const response = await axios.post(
+        `${CONFIG.OPENROUTER_BASE_URL}/chat/completions`,
+        {
+          model: modelId,
+          messages: [{ role: 'user', content: prompt }],
+        },
+        {
+          headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'HTTP-Referer': CONFIG.APP_URL,
+            'X-Title': CONFIG.APP_NAME,
+            'Content-Type': 'application/json',
+          },
+          timeout: CONFIG.TIMEOUT_MS, // Independent timeout per model
+        }
+      );
+
+      const content = response.data.choices?.[0]?.message?.content || "";
+      return {
+        id: modelId,
+        result: { status: 'success', text: content }
+      };
+
+    } catch (error: any) {
+      let code = ErrorCode.UNKNOWN_ERROR;
+      let message = 'Unknown error';
+
+      if (axios.isAxiosError(error)) {
+        if (error.code === 'ECONNABORTED') {
+          code = ErrorCode.TIMEOUT;
+          message = 'Model timed out';
+        } else if (error.response) {
+          // Normalize downstream error
+          const status = error.response.status;
+          const msg = error.response.data?.error?.message || JSON.stringify(error.response.data);
+          code = ErrorCode.PROVIDER_ERROR;
+          message = `[${status}] ${msg}`;
+        } else {
+          code = ErrorCode.OPENROUTER_ERROR;
+          message = error.message;
+        }
+      }
+
+      return {
+        id: modelId,
+        result: { status: 'error', error: { code, message } }
+      };
+    }
+  });
+
+  // Execute in parallel
+  const results = await Promise.all(promises);
+
+  // Construct response map
+  const responseMap: Record<string, ModelResponse> = {};
+  results.forEach(r => {
+    responseMap[r.id] = r.result;
+  });
+
+  const finalResponse: MultiChatResponse = {
+    requestId,
+    order: models, // Preserve request order
+    responses: responseMap
+  };
+
+  res.json(finalResponse);
 });
 
 app.listen(PORT, () => {
