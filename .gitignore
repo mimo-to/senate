@@ -1,0 +1,22 @@
+# Documentation
+all_necessary_documents_for_projects/
+
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+venv/
+.env
+
+# Testing
+coverage/
+
+# Production
+build/
+dist/
+
+# Misc
+.DS_Store
+.vscode/
+.idea/
+*.log
