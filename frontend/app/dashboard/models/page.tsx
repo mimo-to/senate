@@ -1,117 +1,183 @@
 'use client';
 
-import { useState } from 'react';
-import { Save, CheckCircle } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { Save, RefreshCw, Filter, Loader2, Info } from 'lucide-react';
+import Link from 'next/link';
 
-const availableModels = [
-    'openai/gpt-4-turbo',
-    'anthropic/claude-3-opus',
-    'anthropic/claude-3-sonnet',
-    'mistral/mistral-large',
-    'google/gemini-pro-1.5',
-];
+interface Model {
+    id: string;
+    name: string;
+    pricing: {
+        prompt: string;
+        completion: string;
+    };
+}
 
 export default function ModelsPage() {
-    const [selectedModels, setSelectedModels] = useState<string[]>(['openai/gpt-4-turbo']);
-    const [evaluatorModels, setEvaluatorModels] = useState<string[]>(['anthropic/claude-3-sonnet']);
-    const [synthesizerModel, setSynthesizerModel] = useState<string>('openai/gpt-4-turbo');
-    const [saved, setSaved] = useState(false);
+    const [models, setModels] = useState<Model[]>([]);
+    const [filteredModels, setFilteredModels] = useState<Model[]>([]);
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState('');
+    const [filter, setFilter] = useState<'all' | 'free' | 'paid'>('all');
 
-    const toggleModel = (model: string, list: string[], setList: (l: string[]) => void, max: number) => {
-        if (list.includes(model)) {
-            setList(list.filter(m => m !== model));
-        } else {
-            if (list.length < max) {
-                setList([...list, model]);
+    // Phase 2: Simple selection state for now, preserved in session?
+    // Let's just use local state for this page demo, as Chat page calls backend directly.
+    // Actually, implementation plan says Chat page needs to know the model.
+    // We'll save selection to sessionStorage too for Phase 2 simplicity.
+    const [selectedModel, setSelectedModel] = useState('');
+
+    const fetchModels = async () => {
+        const key = sessionStorage.getItem('senate_openrouter_key');
+        if (!key) {
+            setError('No API Key found. Please set it in Settings > API Keys.');
+            return;
+        }
+
+        setLoading(true);
+        setError('');
+
+        try {
+            const res = await fetch('http://localhost:3001/api/models', {
+                headers: {
+                    'Authorization': `Bearer ${key}`
+                }
+            });
+
+            const data = await res.json();
+
+            if (!res.ok) {
+                throw new Error(data.error?.message || 'Failed to fetch models');
             }
+
+            const allModels = data.data as Model[];
+            setModels(allModels);
+            applyFilter(allModels, filter);
+
+            // Auto-select first if none selected
+            if (!selectedModel && allModels.length > 0) {
+                setSelectedModel(allModels[0].id);
+            }
+
+        } catch (err: any) {
+            setError(err.message);
+        } finally {
+            setLoading(false);
         }
     };
 
-    const handleSave = () => {
-        // Save to local storage or backend
-        console.log({ selectedModels, evaluatorModels, synthesizerModel });
-        setSaved(true);
-        setTimeout(() => setSaved(false), 3000);
+    const applyFilter = (list: Model[], type: 'all' | 'free' | 'paid') => {
+        if (type === 'all') {
+            setFilteredModels(list);
+        } else if (type === 'free') {
+            // Logic: pricing prompt and completion == "0"
+            setFilteredModels(list.filter(m =>
+                Number(m.pricing.prompt) === 0 && Number(m.pricing.completion) === 0
+            ));
+        } else if (type === 'paid') {
+            setFilteredModels(list.filter(m =>
+                Number(m.pricing.prompt) > 0 || Number(m.pricing.completion) > 0
+            ));
+        }
+    };
+
+    useEffect(() => {
+        applyFilter(models, filter);
+    }, [filter, models]);
+
+    // Load selection
+    useEffect(() => {
+        const saved = sessionStorage.getItem('senate_selected_model');
+        if (saved) setSelectedModel(saved);
+    }, []);
+
+    const handleSelect = (id: string) => {
+        setSelectedModel(id);
+        sessionStorage.setItem('senate_selected_model', id);
     };
 
     return (
-        <div className="max-w-4xl mx-auto space-y-10">
+        <div className="max-w-4xl mx-auto space-y-8">
             <div>
                 <h2 className="text-2xl font-bold text-gray-900 dark:text-white">Model Configuration</h2>
                 <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                    Configure which models participate in the council.
+                    Select a model for the council.
                 </p>
             </div>
 
-            {/* Answer Models */}
-            <div className="space-y-4">
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white">1. Reasoning Models (Max 5)</h3>
-                <p className="text-sm text-gray-500">Models that will independently generate an answer.</p>
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                    {availableModels.map((model) => (
-                        <div
-                            key={`answer-${model}`}
-                            onClick={() => toggleModel(model, selectedModels, setSelectedModels, 5)}
-                            className={`cursor-pointer relative flex items-center space-x-3 rounded-lg border px-6 py-5 shadow-sm focus-within:ring-2 focus-within:ring-indigo-500 focus-within:ring-offset-2 hover:border-gray-400 ${selectedModels.includes(model)
-                                    ? 'border-indigo-600 ring-1 ring-indigo-600 bg-indigo-50 dark:bg-indigo-900/20'
-                                    : 'border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800'
-                                }`}
-                        >
-                            <div className="min-w-0 flex-1">
-                                <span className="absolute inset-0" aria-hidden="true" />
-                                <p className="text-sm font-medium text-gray-900 dark:text-white">{model}</p>
+            {error && (
+                <div className="rounded-md bg-red-50 p-4 dark:bg-red-900/20">
+                    <div className="flex">
+                        <div className="flex-shrink-0">
+                            <Info className="h-5 w-5 text-red-400" />
+                        </div>
+                        <div className="ml-3">
+                            <h3 className="text-sm font-medium text-red-800 dark:text-red-200">Error</h3>
+                            <div className="mt-2 text-sm text-red-700 dark:text-red-300">{error}</div>
+                            <div className="mt-4">
+                                <Link href="/dashboard/settings/keys" className="text-sm font-medium text-red-800 underline hover:text-red-900">
+                                    Check API Key Settings
+                                </Link>
                             </div>
                         </div>
-                    ))}
+                    </div>
                 </div>
-            </div>
+            )}
 
-            {/* Evaluator Models */}
-            <div className="space-y-4">
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white">2. Evaluator Models (Max 3)</h3>
-                <p className="text-sm text-gray-500">Models that will critique and vote on the answers.</p>
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                    {availableModels.map((model) => (
-                        <div
-                            key={`eval-${model}`}
-                            onClick={() => toggleModel(model, evaluatorModels, setEvaluatorModels, 3)}
-                            className={`cursor-pointer relative flex items-center space-x-3 rounded-lg border px-6 py-5 shadow-sm focus-within:ring-2 focus-within:ring-indigo-500 focus-within:ring-offset-2 hover:border-gray-400 ${evaluatorModels.includes(model)
-                                    ? 'border-purple-600 ring-1 ring-purple-600 bg-purple-50 dark:bg-purple-900/20'
-                                    : 'border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800'
-                                }`}
-                        >
-                            <div className="min-w-0 flex-1">
-                                <span className="absolute inset-0" aria-hidden="true" />
-                                <p className="text-sm font-medium text-gray-900 dark:text-white">{model}</p>
-                            </div>
-                        </div>
-                    ))}
+            <div className="flex items-center justify-between">
+                <div className="flex items-center space-x-2">
+                    <button
+                        onClick={() => setFilter('all')}
+                        className={`px-3 py-1 rounded-full text-sm font-medium ${filter === 'all' ? 'bg-indigo-100 text-indigo-700' : 'text-gray-500 hover:bg-gray-100'}`}
+                    >
+                        All
+                    </button>
+                    <button
+                        onClick={() => setFilter('free')}
+                        className={`px-3 py-1 rounded-full text-sm font-medium ${filter === 'free' ? 'bg-green-100 text-green-700' : 'text-gray-500 hover:bg-gray-100'}`}
+                    >
+                        Free
+                    </button>
+                    <button
+                        onClick={() => setFilter('paid')}
+                        className={`px-3 py-1 rounded-full text-sm font-medium ${filter === 'paid' ? 'bg-blue-100 text-blue-700' : 'text-gray-500 hover:bg-gray-100'}`}
+                    >
+                        Paid
+                    </button>
                 </div>
-            </div>
-
-            {/* Synthesizer Model */}
-            <div className="space-y-4">
-                <h3 className="text-lg font-medium text-gray-900 dark:text-white">3. Synthesizer Model</h3>
-                <p className="text-sm text-gray-500">The model that combines the best answers into the final output.</p>
-                <select
-                    value={synthesizerModel}
-                    onChange={(e) => setSynthesizerModel(e.target.value)}
-                    className="mt-2 block w-full rounded-md border-0 py-1.5 pl-3 pr-10 text-gray-900 ring-1 ring-inset ring-gray-300 focus:ring-2 focus:ring-indigo-600 sm:text-sm sm:leading-6 dark:bg-gray-800 dark:text-white dark:ring-gray-700"
-                >
-                    {availableModels.map((model) => (
-                        <option key={model} value={model}>{model}</option>
-                    ))}
-                </select>
-            </div>
-
-            <div className="pt-6">
                 <button
-                    onClick={handleSave}
-                    className="inline-flex items-center rounded-md bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                    onClick={fetchModels}
+                    className="inline-flex items-center rounded-md bg-white px-3 py-2 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 hover:bg-gray-50 dark:bg-gray-700 dark:text-white dark:ring-gray-600"
                 >
-                    {saved ? <CheckCircle className="mr-2 h-4 w-4" /> : <Save className="mr-2 h-4 w-4" />}
-                    {saved ? 'Configuration Saved' : 'Save Configuration'}
+                    {loading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
+                    Fetch Models
                 </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                {filteredModels.length === 0 && !loading && (
+                    <div className="col-span-full py-12 text-center text-gray-500">
+                        {models.length === 0 ? "No models loaded. Click 'Fetch Models'." : "No models match filter."}
+                    </div>
+                )}
+
+                {filteredModels.map((model) => (
+                    <div
+                        key={model.id}
+                        onClick={() => handleSelect(model.id)}
+                        className={`cursor-pointer relative flex flex-col items-start space-y-2 rounded-lg border p-4 shadow-sm focus-within:ring-2 focus-within:ring-indigo-500 hover:border-gray-400 ${selectedModel === model.id
+                                ? 'border-indigo-600 ring-1 ring-indigo-600 bg-indigo-50 dark:bg-indigo-900/20'
+                                : 'border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800'
+                            }`}
+                    >
+                        <div className="w-full flex justify-between items-start">
+                            <p className="text-sm font-bold text-gray-900 dark:text-white break-all">{model.name}</p>
+                            {(Number(model.pricing.prompt) === 0 && Number(model.pricing.completion) === 0) && (
+                                <span className="inline-flex items-center rounded-full bg-green-50 px-2 py-1 text-xs font-medium text-green-700 ring-1 ring-inset ring-green-600/20">Free</span>
+                            )}
+                        </div>
+                        <p className="text-xs text-gray-500 dark:text-gray-400 break-all">{model.id}</p>
+                    </div>
+                ))}
             </div>
         </div>
     );
