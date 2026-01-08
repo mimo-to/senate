@@ -56,9 +56,15 @@ export const validateChatRequest = (req: Request, res: Response, next: NextFunct
             res.status(400).json({ error: { code: 'INVALID_MODEL_COUNT', message: `Models array must have between 1 and ${CONFIG.MAX_CONCURRENT_MODELS} items.` } });
             return;
         }
-        // Check entries
-        if (!models.every(m => typeof m === 'string')) {
-            res.status(400).json({ error: { code: 'INVALID_MODEL_ID', message: 'All model items must be strings.' } });
+        // Check entries: Support { id: string, provider: string }
+        const isValidStructure = models.every(m =>
+            typeof m === 'object' && m !== null &&
+            typeof m.id === 'string' &&
+            typeof m.provider === 'string'
+        );
+
+        if (!isValidStructure) {
+            res.status(400).json({ error: { code: 'INVALID_MODEL_STRUCTURE', message: 'Models must be objects with {id, provider}.' } });
             return;
         }
     } else {
@@ -73,7 +79,13 @@ export const validateChatRequest = (req: Request, res: Response, next: NextFunct
 };
 
 export const validateEvaluateRequest = (req: Request, res: Response, next: NextFunction) => {
-    const { responses, evaluators } = req.body;
+    const { responses, evaluators, keyring } = req.body;
+
+    // 0. Validate Keyring
+    if (!keyring || typeof keyring !== 'object') {
+        res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Keyring object required' } });
+        return;
+    }
 
     // 1. Validate Responses (Min 2, Max 5)
     if (!responses || typeof responses !== 'object' || Array.isArray(responses)) {
@@ -89,6 +101,17 @@ export const validateEvaluateRequest = (req: Request, res: Response, next: NextF
     // 2. Validate Evaluators (Min 1, Max 2)
     if (!evaluators || !Array.isArray(evaluators) || evaluators.length < 1 || evaluators.length > 2) {
         res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Must select 1 or 2 evaluators' } });
+        return;
+    }
+
+    // Check evaluator structure
+    const isValidEvaluators = evaluators.every((e: any) =>
+        typeof e === 'object' && e !== null &&
+        typeof e.id === 'string' &&
+        typeof e.provider === 'string'
+    );
+    if (!isValidEvaluators) {
+        res.status(400).json({ error: { code: 'INVALID_EVALUATOR_STRUCTURE', message: 'Evaluators must be objects with {id, provider}' } });
         return;
     }
 

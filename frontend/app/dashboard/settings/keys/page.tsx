@@ -1,37 +1,96 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { Key, Save, CheckCircle, AlertTriangle, ExternalLink } from 'lucide-react';
+import { Key, Save, CheckCircle, AlertTriangle, Server, Trash2, Power } from 'lucide-react';
+
+interface Keyring {
+    [providerId: string]: string; // apiKey or 'enabled'
+}
+
+const PROVIDERS_CONFIG = [
+    { id: 'openai', label: 'OpenAI', description: 'GPT-3.5, GPT-4, etc.', requiresKey: true },
+    { id: 'anthropic', label: 'Anthropic', description: 'Claude 3 Opus, Sonnet, Haiku', requiresKey: true },
+    { id: 'groq', label: 'Groq', description: 'Llama 3, Mixtral (Fast)', requiresKey: true },
+    { id: 'openrouter', label: 'OpenRouter', description: 'Aggregator for many models', requiresKey: true },
+    { id: 'ollama', label: 'Ollama', description: 'Local LLMs (localhost:11434)', requiresKey: false },
+    { id: 'mock', label: 'Mock Provider', description: 'Offline Testing & Dev', requiresKey: false },
+];
 
 export default function ApiKeysPage() {
-    const [apiKey, setApiKey] = useState('');
-    const [saved, setSaved] = useState(false);
-    const [showKey, setShowKey] = useState(false);
+    const [keyring, setKeyring] = useState<Keyring>({});
+    const [inputs, setInputs] = useState<Record<string, string>>({});
+    const [showKeys, setShowKeys] = useState<Record<string, boolean>>({});
 
     useEffect(() => {
-        // Only verify presence, don't auto-fill for security unless user wants? 
-        // Actually, UX-wise it's better to show empty or masked if existing.
-        const stored = sessionStorage.getItem('senate_openrouter_key');
-        if (stored) setApiKey(stored);
+        // Migration: Clear legacy single-provider keys if they exist
+        const oldProvider = sessionStorage.getItem('senate_provider');
+        if (oldProvider) {
+            console.log('Migrating legacy provider to keyring...');
+            const oldKey = sessionStorage.getItem('senate_api_key');
+            if (oldKey || ['ollama', 'mock'].includes(oldProvider)) {
+                const newKeyring = { [oldProvider]: oldKey || 'enabled' };
+                sessionStorage.setItem('senate_keyring', JSON.stringify(newKeyring));
+                setKeyring(newKeyring);
+            }
+            sessionStorage.removeItem('senate_provider');
+            sessionStorage.removeItem('senate_api_key');
+        } else {
+            // Load Keyring
+            try {
+                const stored = sessionStorage.getItem('senate_keyring');
+                if (stored) setKeyring(JSON.parse(stored));
+            } catch (e) {
+                console.error('Failed to parse keyring', e);
+            }
+        }
     }, []);
 
-    const handleSave = (e: React.FormEvent) => {
-        e.preventDefault();
-        if (!apiKey.startsWith('sk-or-')) {
-            alert('Invalid key format. Should start with sk-or-');
-            return;
+    const saveKeyring = (newKeyring: Keyring) => {
+        setKeyring(newKeyring);
+        sessionStorage.setItem('senate_keyring', JSON.stringify(newKeyring));
+        // Clear cached models force re-fetch
+        sessionStorage.removeItem('senate_selected_models');
+        sessionStorage.removeItem('senate_results');
+    };
+
+    const handleConnect = (providerId: string) => {
+        const config = PROVIDERS_CONFIG.find(p => p.id === providerId);
+        if (!config) return;
+
+        let keyToSave = 'enabled'; // Default for keyless
+
+        if (config.requiresKey) {
+            const rawKey = inputs[providerId] || '';
+            const trimmedKey = rawKey.trim();
+
+            if (trimmedKey.length === 0) {
+                alert(`Please enter a valid API key for ${config.label}`);
+                return;
+            }
+            if (providerId === 'openai' && !trimmedKey.startsWith('sk-')) {
+                alert('Invalid OpenAI Key. Must start with sk-');
+                return;
+            }
+            keyToSave = trimmedKey;
         }
-        sessionStorage.setItem('senate_openrouter_key', apiKey);
-        setSaved(true);
-        setTimeout(() => setSaved(false), 3000);
+
+        const newKeyring = { ...keyring, [providerId]: keyToSave };
+        saveKeyring(newKeyring);
+        setInputs(prev => ({ ...prev, [providerId]: '' })); // Clear input for security
+    };
+
+    const handleDisconnect = (providerId: string) => {
+        const newKeyring = { ...keyring };
+        delete newKeyring[providerId];
+        saveKeyring(newKeyring);
     };
 
     return (
-        <div className="max-w-2xl mx-auto space-y-8">
+        <div className="max-w-4xl mx-auto space-y-8">
             <div>
-                <h2 className="text-2xl font-bold text-gray-900 dark:text-white">API Keys</h2>
+                <h2 className="text-2xl font-bold text-gray-900 dark:text-white">Provider Registry</h2>
                 <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                    Manage your connection to OpenRouter.
+                    Connect multiple AI providers to create a diverse council.
                 </p>
             </div>
 
@@ -43,59 +102,78 @@ export default function ApiKeysPage() {
                     <div className="ml-3">
                         <h3 className="text-sm font-medium text-yellow-800 dark:text-yellow-200">Session Storage Only</h3>
                         <div className="mt-2 text-sm text-yellow-700 dark:text-yellow-300">
-                            <p>
-                                Your API key is saved only in this browser tab's RAM. It will be wiped when you close the tab.
-                                Never share your key with anyone.
-                            </p>
+                            <p>Keys are stored in memory. Closing this tab will disconnect all providers.</p>
                         </div>
                     </div>
                 </div>
             </div>
 
-            <div className="bg-white dark:bg-gray-800 shadow sm:rounded-lg">
-                <div className="px-4 py-5 sm:p-6">
-                    <h3 className="text-base font-semibold leading-6 text-gray-900 dark:text-white">
-                        OpenRouter API Key
-                    </h3>
-                    <div className="mt-2 max-w-xl text-sm text-gray-500 dark:text-gray-400">
-                        <a
-                            href="https://openrouter.ai/keys"
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center font-medium text-indigo-600 hover:text-indigo-500"
-                        >
-                            Get your API key from OpenRouter <ExternalLink className="ml-1 h-3 w-3" />
-                        </a>
-                    </div>
-                    <form className="mt-5 sm:flex sm:items-center" onSubmit={handleSave}>
-                        <div className="relative w-full sm:max-w-xs">
-                            <label htmlFor="api-key" className="sr-only">API Key</label>
-                            <input
-                                type={showKey ? "text" : "password"}
-                                name="api-key"
-                                id="api-key"
-                                className="block w-full rounded-md border-0 py-1.5 pr-10 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6 dark:bg-gray-900 dark:text-white dark:ring-gray-700"
-                                placeholder="sk-or-v1-..."
-                                value={apiKey}
-                                onChange={(e) => setApiKey(e.target.value)}
-                            />
-                            <button
-                                type="button"
-                                onClick={() => setShowKey(!showKey)}
-                                className="absolute inset-y-0 right-0 flex items-center pr-3 text-gray-400 hover:text-gray-600"
-                            >
-                                {showKey ? "Hide" : "Show"}
-                            </button>
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                {PROVIDERS_CONFIG.map((provider) => {
+                    const isConnected = !!keyring[provider.id];
+
+                    return (
+                        <div key={provider.id} className={`
+                            relative flex flex-col rounded-lg border p-6 shadow-sm transition-all
+                            ${isConnected
+                                ? 'border-green-200 bg-green-50 dark:bg-green-900/10 dark:border-green-800'
+                                : 'border-gray-200 bg-white dark:bg-gray-800 dark:border-gray-700'}
+                        `}>
+                            <div className="flex items-center justify-between mb-4">
+                                <div className="flex items-center space-x-3">
+                                    <div className={`p-2 rounded-md ${isConnected ? 'bg-green-100 text-green-600' : 'bg-gray-100 text-gray-500'}`}>
+                                        <Server className="h-5 w-5" />
+                                    </div>
+                                    <h3 className="text-sm font-medium text-gray-900 dark:text-white">{provider.label}</h3>
+                                </div>
+                                {isConnected && <CheckCircle className="h-5 w-5 text-green-500" />}
+                            </div>
+
+                            <p className="text-xs text-gray-500 dark:text-gray-400 mb-6 flex-grow">
+                                {provider.description}
+                            </p>
+
+                            {isConnected ? (
+                                <div className="mt-auto">
+                                    <div className="flex items-center justify-between">
+                                        <span className="inline-flex items-center rounded-full bg-green-100 px-2.5 py-0.5 text-xs font-medium text-green-800">
+                                            Active
+                                        </span>
+                                        <button
+                                            onClick={() => handleDisconnect(provider.id)}
+                                            className="text-red-600 hover:text-red-800 text-sm font-medium flex items-center"
+                                        >
+                                            <Trash2 className="h-4 w-4 mr-1" /> Disconnect
+                                        </button>
+                                    </div>
+                                </div>
+                            ) : (
+                                <div className="mt-auto space-y-3">
+                                    {provider.requiresKey && (
+                                        <div className="relative rounded-md shadow-sm">
+                                            <div className="absolute inset-y-0 left-0 flex items-center pl-2 pointer-events-none">
+                                                <Key className="h-4 w-4 text-gray-400" />
+                                            </div>
+                                            <input
+                                                type={showKeys[provider.id] ? "text" : "password"}
+                                                className="block w-full rounded-md border-0 py-1.5 pl-8 pr-8 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-xs sm:leading-6 dark:bg-gray-700 dark:text-white dark:ring-gray-600"
+                                                placeholder="API Key"
+                                                value={inputs[provider.id] || ''}
+                                                onChange={(e) => setInputs(prev => ({ ...prev, [provider.id]: e.target.value }))}
+                                            />
+                                        </div>
+                                    )}
+                                    <button
+                                        onClick={() => handleConnect(provider.id)}
+                                        className="w-full inline-flex justify-center items-center rounded-md bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                                    >
+                                        <Power className="mr-2 h-4 w-4" /> Connect
+                                    </button>
+                                </div>
+                            )}
                         </div>
-                        <button
-                            type="submit"
-                            className="mt-3 inline-flex w-full items-center justify-center rounded-md bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 sm:ml-3 sm:mt-0 sm:w-auto"
-                        >
-                            {saved ? <CheckCircle className="mr-2 h-4 w-4" /> : <Save className="mr-2 h-4 w-4" />}
-                            {saved ? 'Saved' : 'Save Session Key'}
-                        </button>
-                    </form>
-                </div>
+                    );
+                })}
             </div>
         </div>
     );

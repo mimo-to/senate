@@ -1,11 +1,12 @@
-import express, { Request, Response } from 'express';
+import express, { Request, Response } from 'express'; // Force Restart
+
 import cors from 'cors';
 import dotenv from 'dotenv';
-import axios from 'axios';
 import { CONFIG } from './config';
 import { requestLogger, validateChatRequest, validateEvaluateRequest, rateLimiter } from './middleware/validation';
 import { ApiError, MultiChatResponse, ModelResponse, ErrorCode, EvaluatorResult } from './types';
 import crypto from 'crypto';
+import { getProvider } from './providers';
 
 dotenv.config();
 
@@ -16,194 +17,135 @@ app.use(cors());
 app.use(express.json());
 app.use(requestLogger);
 
-let modelCache: any[] | null = null;
-let modelCacheTimestamp = 0;
-
-const fetchModels = async (apiKey: string) => {
-  const now = Date.now();
-  if (modelCache && (now - modelCacheTimestamp < CONFIG.MODEL_CACHE_TTL_MS)) {
-    return modelCache;
-  }
-
-  try {
-    const response = await axios.get(`${CONFIG.OPENROUTER_BASE_URL}/models`, {
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'HTTP-Referer': CONFIG.APP_URL,
-        'X-Title': CONFIG.APP_NAME,
-      }
-    });
-    modelCache = response.data.data;
-    modelCacheTimestamp = now;
-    return modelCache;
-  } catch (error) {
-    console.error('Failed to fetch models:', error);
-    throw new Error('Failed to fetch models from OpenRouter');
-  }
+// Helper to extract Auth
+const getApiKey = (req: Request): string | undefined => {
+  return req.headers.authorization?.split(' ')[1];
 };
 
-app.get('/api/models', rateLimiter, async (req: Request, res: Response) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: { code: 'MISSING_API_KEY', message: 'Authorization header required' } });
+// ENDPOINT: Get Models
+app.post('/api/models', rateLimiter, async (req: Request, res: Response) => {
+  const { provider } = req.body;
+  const apiKey = getApiKey(req);
+
+  if (!provider || typeof provider !== 'string') {
+    res.status(400).json({ error: { code: 'INVALID_PROVIDER', message: 'Provider ID required' } });
     return;
   }
-  const apiKey = authHeader.split(' ')[1];
 
   try {
-    const models = await fetchModels(apiKey);
-    res.json({ data: models });
-  } catch (error) {
-    res.status(502).json({ error: { code: 'OPENROUTER_ERROR', message: 'Failed to fetch models' } });
-  }
-});
+    const adapter = getProvider(provider);
 
-app.post('/api/chat', rateLimiter, validateChatRequest, async (req: Request, res: Response) => {
-  const { model, prompt } = req.body;
-  const apiKey = req.headers.authorization?.split(' ')[1];
-
-  try {
-    const response = await axios.post(
-      `${CONFIG.OPENROUTER_BASE_URL}/chat/completions`,
-      {
-        model: model,
-        messages: [{ role: 'user', content: prompt }],
-      },
-      {
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'HTTP-Referer': CONFIG.APP_URL,
-          'X-Title': CONFIG.APP_NAME,
-          'Content-Type': 'application/json',
-        },
-        timeout: CONFIG.TIMEOUT_MS,
-      }
-    );
-    res.json(response.data);
-
-  } catch (error: any) {
-    if (axios.isAxiosError(error)) {
-      if (error.code === 'ECONNABORTED') {
-        res.status(504).json({ error: { code: 'TIMEOUT', message: 'Request to OpenRouter timed out' } });
-        return;
-      }
-      if (error.response) {
-        res.status(error.response.status).json({
-          error: { code: 'UPSTREAM_ERROR', message: JSON.stringify(error.response.data) }
-        });
-        return;
-      }
+    // Auth Check
+    if (adapter.requiresKey && !apiKey) {
+      res.status(401).json({ error: { code: 'MISSING_API_KEY', message: 'Authorization header required' } });
+      return;
     }
-    res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: 'An unexpected error occurred' } });
+
+    const models = await adapter.getModels(apiKey);
+
+    // Map to frontend expected format
+    const formattedModels = models.map(m => ({
+      id: m.id,
+      name: m.label,
+      pricing: { prompt: '0', completion: '0' }
+    }));
+
+    res.json({ data: formattedModels });
+  } catch (error: any) {
+    res.status(400).json({ error: { code: error.code || 'PROVIDER_ERROR', message: error.message } });
   }
 });
 
-// PHASE 3: Multi-Model Chat
+// ENDPOINT: Multi-Chat
 app.post('/api/chat/multi', rateLimiter, validateChatRequest, async (req: Request, res: Response) => {
-  const { models, prompt } = req.body as { models: string[], prompt: string };
-  const apiKey = req.headers.authorization?.split(' ')[1];
-  const requestId = crypto.randomUUID(); // Requires Node 19+ or polyfill. If <19, use legacy. Assuming modern Node per instructions.
+  const { models, prompt, keyring } = req.body as {
+    models: { id: string, provider: string }[],
+    prompt: string,
+    keyring: Record<string, string>
+  };
 
-  // Validation: Max 5 models (Reinforced)
-  if (models.length > 5) {
-    res.status(400).json({ error: { code: ErrorCode.INVALID_REQUEST, message: 'Max 5 models allowed' } });
+  const requestId = crypto.randomUUID();
+
+  // Validate Keyring Presence
+  if (!keyring || typeof keyring !== 'object') {
+    res.status(400).json({ error: { code: 'MISSING_KEYRING', message: 'Keyring object required in body.' } });
     return;
   }
 
-  // Phase Boundary: Reject multi-turn arrays (Payload already guarded by validateChatRequest type check primarily, but logic here ensures strict single-turn)
-  // (req.body.prompt is string, so we are safe from array injection)
-
-  const promises = models.map(async (modelId): Promise<{ id: string, result: ModelResponse }> => {
+  const promises = models.map(async (model): Promise<{ id: string, result: ModelResponse }> => {
     try {
-      const response = await axios.post(
-        `${CONFIG.OPENROUTER_BASE_URL}/chat/completions`,
-        {
-          model: modelId,
-          messages: [{ role: 'user', content: prompt }],
-        },
-        {
-          headers: {
-            'Authorization': `Bearer ${apiKey}`,
-            'HTTP-Referer': CONFIG.APP_URL,
-            'X-Title': CONFIG.APP_NAME,
-            'Content-Type': 'application/json',
-          },
-          timeout: CONFIG.TIMEOUT_MS, // Independent timeout per model
+      const adapter = getProvider(model.provider);
+      let apiKey = keyring[model.provider];
+
+      // Auth Check per Provider
+      if (adapter.requiresKey) {
+        if (!apiKey) {
+          throw new Error(`Missing API Key for provider '${model.provider}'`);
         }
-      );
-
-      const content = response.data.choices?.[0]?.message?.content || "";
-      return {
-        id: modelId,
-        result: { status: 'success', text: content }
-      };
-
-    } catch (error: any) {
-      let code = ErrorCode.UNKNOWN_ERROR;
-      let message = 'Unknown error';
-
-      if (axios.isAxiosError(error)) {
-        if (error.code === 'ECONNABORTED') {
-          code = ErrorCode.TIMEOUT;
-          message = 'Model timed out';
-        } else if (error.response) {
-          // Normalize downstream error
-          const status = error.response.status;
-          const msg = error.response.data?.error?.message || JSON.stringify(error.response.data);
-          code = ErrorCode.PROVIDER_ERROR;
-          message = `[${status}] ${msg}`;
-        } else {
-          code = ErrorCode.OPENROUTER_ERROR;
-          message = error.message;
+        if (apiKey.startsWith('sk-')) {
+          // Standard check, but some like openrouter also start with sk- or similar. 
+          // Trust the keyring value for now. 
         }
       }
 
+      const text = await adapter.chat({
+        apiKey,
+        model: model.id,
+        prompt,
+        temperature: 0.7,
+        mode: 'reasoning'
+      });
+
       return {
-        id: modelId,
-        result: { status: 'error', error: { code, message } }
+        id: model.id,
+        result: { status: 'success', text }
+      };
+    } catch (error: any) {
+      return {
+        id: model.id,
+        result: { status: 'error', error: { code: error.code || ErrorCode.PROVIDER_ERROR, message: error.message } }
       };
     }
   });
 
-  // Execute in parallel
   const results = await Promise.all(promises);
 
-  // Construct response map
   const responseMap: Record<string, ModelResponse> = {};
-  results.forEach(r => {
-    responseMap[r.id] = r.result;
-  });
+  results.forEach(r => { responseMap[r.id] = r.result; });
 
   const finalResponse: MultiChatResponse = {
     requestId,
-    order: models, // Preserve request order
+    order: models.map(m => m.id),
     responses: responseMap
   };
 
   res.json(finalResponse);
 });
 
-// PHASE 4: Evaluation
+// ENDPOINT: Evaluation
 app.post('/api/evaluate', rateLimiter, validateEvaluateRequest, async (req: Request, res: Response) => {
-  const { responses, evaluators } = req.body as { responses: Record<string, string>, evaluators: string[] };
-  const apiKey = req.headers.authorization?.split(' ')[1];
+  const { responses, evaluators, keyring } = req.body as {
+    responses: Record<string, string>,
+    evaluators: { id: string, provider: string }[],
+    keyring: Record<string, string>
+  };
 
-  // 1. Alias Mapping (A, B, C...) - Strict Input Order
-  const modelIds = Object.keys(responses);
-  const aliasMap: Record<string, string> = {}; // A -> ModelID
-  const reverseAliasMap: Record<string, string> = {}; // ModelID -> A
-  const aliases = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+  // Note: We ignore the Authorization header in favor of the keyring for multi-provider support.
 
-  const promptCandidates = modelIds.map((id, index) => {
-    const alias = aliases[index];
-    aliasMap[alias] = id;
-    reverseAliasMap[id] = alias;
-    // Truncate to 4000 chars guard
-    const text = responses[id].substring(0, 4000);
-    return `Answer ${alias}:\n${text}\n---`;
-  }).join('\n\n');
+  try {
+    // 1. Alias Mapping
+    const modelIds = Object.keys(responses);
+    const aliasMap: Record<string, string> = {};
+    const aliases = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 
-  const evalPrompt = `
+    const promptCandidates = modelIds.map((id, index) => {
+      const alias = aliases[index];
+      aliasMap[alias] = id;
+      const text = responses[id].substring(0, 4000);
+      return `Answer ${alias}:\n${text}\n---`;
+    }).join('\n\n');
+
+    const evalPrompt = `
 You are an impartial AI Judge.
 Below are ${modelIds.length} anonymous answers to the same question.
 
@@ -217,124 +159,102 @@ Your tasks:
 Constraints:
 - Scores must be 1-10.
 - Return STRICT JSON only.
-- No markdown, no prose.
+- Format: { "scores": { "A": 8 }, "top2": ["A"], "winner": "A" }
+`;
 
-Format:
-{
-  "scores": { "A": 8, "B": 6 },
-  "top2": ["A", "B"],
-  "winner": "A"
-}`;
-
-  const promises = evaluators.map(async (evaluatorId): Promise<EvaluatorResult> => {
-    try {
-      const response = await axios.post(
-        `${CONFIG.OPENROUTER_BASE_URL}/chat/completions`,
-        {
-          model: evaluatorId,
-          messages: [{ role: 'user', content: evalPrompt }],
-          temperature: 0.1 // Low temp for deterministic logic
-        },
-        {
-          headers: {
-            'Authorization': `Bearer ${apiKey}`,
-            'HTTP-Referer': CONFIG.APP_URL,
-            'X-Title': CONFIG.APP_NAME,
-            'Content-Type': 'application/json',
-          },
-          timeout: CONFIG.TIMEOUT_MS
-        }
-      );
-
-      const rawContent = response.data.choices?.[0]?.message?.content || "";
-
-      // JSON Extraction (First valid block)
-      let jsonStr = rawContent.trim();
-      const jsonMatch = jsonStr.match(/\{[\s\S]*\}/);
-      if (jsonMatch) jsonStr = jsonMatch[0];
-
+    const promises = evaluators.map(async (evaluator): Promise<EvaluatorResult> => {
       try {
-        const parsed = JSON.parse(jsonStr);
+        const adapter = getProvider(evaluator.provider);
+        const token = keyring[evaluator.provider];
 
-        // Validate Scores
-        if (!parsed.scores || typeof parsed.scores !== 'object') {
-          return { id: evaluatorId, status: 'invalid', reason: 'MISSING_SCORES' };
-        }
-
-        // Clamp & Validate Keys
-        const clampedScores: Record<string, number> = {};
-        for (const alias of Object.keys(aliasMap)) {
-          if (parsed.scores[alias] === undefined) {
-            return { id: evaluatorId, status: 'invalid', reason: `MISSING_SCORE_FOR_${alias}` };
+        // 1. MOCK SHORT-CIRCUIT
+        if (adapter.id === 'mock') {
+          // Proceed
+        } else {
+          // 2. STRICT AUTH
+          if (adapter.requiresKey) {
+            if (!token) {
+              throw new Error(`Missing API Key for provider '${evaluator.provider}'`);
+            }
           }
-          let s = Number(parsed.scores[alias]);
-          if (isNaN(s)) s = 1;
-          if (s < 1) s = 1;
-          if (s > 10) s = 10;
-          clampedScores[alias] = s;
         }
 
-        return {
-          id: evaluatorId,
-          status: 'valid',
-          scores: clampedScores,
-          top2: parsed.top2 || [], // We could strictly recompute, but let's trust if scores valid? Instructions say "Recompute if mismatch". 
-          // Let's strictly recompute top2 from scores for consistency
-          winner: parsed.winner
-        };
+        const rawContent = await adapter.chat({
+          apiKey: token,
+          model: evaluator.id,
+          prompt: evalPrompt,
+          temperature: 0.1,
+          mode: 'evaluation' // Explicit Mode
+        });
 
-      } catch (e) {
-        return { id: evaluatorId, status: 'invalid', reason: 'MALFORMED_JSON' };
+        // JSON Extraction
+        let jsonStr = rawContent.trim();
+        const jsonMatch = jsonStr.match(/\{[\s\S]*\}/);
+        if (jsonMatch) jsonStr = jsonMatch[0];
+
+        try {
+          const parsed = JSON.parse(jsonStr);
+          // Simple validation
+          if (!parsed.scores) throw new Error('Missing scores');
+
+          const clampedScores: Record<string, number> = {};
+          for (const alias of Object.keys(aliasMap)) {
+            let s = Number(parsed.scores[alias] || 1);
+            if (s < 1) s = 1; if (s > 10) s = 10;
+            clampedScores[alias] = s;
+          }
+
+          return {
+            id: evaluator.id,
+            status: 'valid',
+            scores: clampedScores,
+            top2: parsed.top2 || [],
+            winner: parsed.winner
+          };
+        } catch (e) {
+          return { id: evaluator.id, status: 'invalid', reason: 'MALFORMED_JSON' };
+        }
+      } catch (error: any) {
+        return { id: evaluator.id, status: 'error', reason: error.message };
       }
+    });
 
-    } catch (error: any) {
-      return { id: evaluatorId, status: 'error', reason: error.message };
-    }
-  });
+    const evaluatorResults = await Promise.all(promises);
 
-  const evaluatorResults = await Promise.all(promises);
+    // Aggregation Logic (Same as before)
+    const validResults = evaluatorResults.filter((r: EvaluatorResult) => r.status === 'valid');
+    const finalScores: Record<string, number> = {};
+    Object.keys(aliasMap).forEach(a => finalScores[a] = 0);
 
-  // Aggregation
-  const validResults = evaluatorResults.filter((r: EvaluatorResult) => r.status === 'valid');
-  const finalScores: Record<string, number> = {};
-
-  // Init
-  Object.keys(aliasMap).forEach(a => finalScores[a] = 0);
-
-  if (validResults.length > 0) {
-    // Sum
-    validResults.forEach((r: EvaluatorResult) => {
-      Object.keys(r.scores!).forEach(a => {
-        finalScores[a] += r.scores![a];
+    if (validResults.length > 0) {
+      validResults.forEach(r => {
+        Object.keys(r.scores!).forEach(a => finalScores[a] += r.scores![a]);
       });
+      Object.keys(finalScores).forEach(a => {
+        finalScores[a] = Number((finalScores[a] / validResults.length).toFixed(2));
+      });
+    }
+
+    const sortedAliases = Object.keys(finalScores).sort((a, b) => {
+      const diff = finalScores[b] - finalScores[a];
+      if (Math.abs(diff) > 0.01) return diff;
+      return a.localeCompare(b);
     });
-    // Average
-    Object.keys(finalScores).forEach(a => {
-      finalScores[a] = Number((finalScores[a] / validResults.length).toFixed(2));
+
+    res.json({
+      perEvaluator: evaluatorResults.reduce((acc: any, curr) => ({ ...acc, [curr.id]: curr }), {}),
+      final: { scores: finalScores, top2: sortedAliases.slice(0, 2), winner: sortedAliases[0] },
+      aliasMap
     });
+
+  } catch (error: any) {
+    res.status(400).json({ error: { code: error.code || 'INTERNAL_ERROR', message: error.message } });
   }
+});
 
-  // Determine Winner (Highest Avg -> Alphabetical)
-  const sortedAliases = Object.keys(finalScores).sort((a, b) => {
-    const diff = finalScores[b] - finalScores[a];
-    if (Math.abs(diff) > 0.01) return diff; // Higher score first
-    return a.localeCompare(b); // Alphabetical tie-break
-  });
-
-  const winner = sortedAliases[0];
-  const top2 = sortedAliases.slice(0, 2);
-
-  const responsePayload = {
-    perEvaluator: evaluatorResults.reduce((acc: any, curr: EvaluatorResult) => ({ ...acc, [curr.id]: curr }), {}),
-    final: {
-      scores: finalScores,
-      top2,
-      winner
-    },
-    aliasMap
-  };
-
-  res.json(responsePayload);
+// Global 404 Handler
+app.use((req, res) => {
+  res.status(404).json({ error: { code: 'NOT_FOUND', message: `Endpoint '${req.path}' not found` } });
 });
 
 app.listen(PORT, () => {
