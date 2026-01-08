@@ -72,6 +72,37 @@ export const validateChatRequest = (req: Request, res: Response, next: NextFunct
     next();
 };
 
+export const validateEvaluateRequest = (req: Request, res: Response, next: NextFunction) => {
+    const { responses, evaluators } = req.body;
+
+    // 1. Validate Responses (Min 2, Max 5)
+    if (!responses || typeof responses !== 'object' || Array.isArray(responses)) {
+        res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Responses must be an object' } });
+        return;
+    }
+    const keys = Object.keys(responses);
+    if (keys.length < 2 || keys.length > 5) {
+        res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Must evaluate between 2 and 5 models' } });
+        return;
+    }
+
+    // 2. Validate Evaluators (Min 1, Max 2)
+    if (!evaluators || !Array.isArray(evaluators) || evaluators.length < 1 || evaluators.length > 2) {
+        res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Must select 1 or 2 evaluators' } });
+        return;
+    }
+
+    // 3. Phase Boundary Guards (Strict)
+    const forbiddenKeys = ['synthesis', 'aggregation', 'finalText'];
+    const hasForbidden = Object.keys(req.body).some(k => forbiddenKeys.includes(k));
+    if (hasForbidden) {
+        res.status(400).json({ error: { code: 'PHASE_BOUNDARY_VIOLATION', message: 'Evaluation only. Synthesis forbidden.' } });
+        return;
+    }
+
+    next();
+};
+
 export const rateLimiter = (req: Request, res: Response, next: NextFunction) => {
     const ip = req.ip || 'unknown';
     const now = Date.now();

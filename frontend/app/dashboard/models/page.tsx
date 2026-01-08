@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { RefreshCw, Info, Check } from 'lucide-react';
+import { RefreshCw, Info, Check, Search } from 'lucide-react';
 import Link from 'next/link';
 
 interface Model {
@@ -21,6 +21,7 @@ export default function ModelsPage() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
     const [filter, setFilter] = useState<'all' | 'free' | 'paid'>('all');
+    const [searchQuery, setSearchQuery] = useState(''); // New Search State
 
     // Phase 3: Multi-select
     const [selectedModels, setSelectedModels] = useState<string[]>([]);
@@ -50,7 +51,7 @@ export default function ModelsPage() {
 
             const allModels = data.data as Model[];
             setModels(allModels);
-            applyFilter(allModels, filter);
+            // Effect will handle filtering/sorting
 
         } catch (err: any) {
             setError(err.message);
@@ -59,23 +60,37 @@ export default function ModelsPage() {
         }
     };
 
-    const applyFilter = (list: Model[], type: 'all' | 'free' | 'paid') => {
-        if (type === 'all') {
-            setFilteredModels(list);
-        } else if (type === 'free') {
-            setFilteredModels(list.filter(m =>
-                Number(m.pricing.prompt) === 0 && Number(m.pricing.completion) === 0
-            ));
-        } else if (type === 'paid') {
-            setFilteredModels(list.filter(m =>
-                Number(m.pricing.prompt) > 0 || Number(m.pricing.completion) > 0
-            ));
-        }
-    };
-
+    // Consolidated Filter & Sort Logic
     useEffect(() => {
-        applyFilter(models, filter);
-    }, [filter, models]);
+        let result = [...models];
+
+        // 1. Filter by Type
+        if (filter === 'free') {
+            result = result.filter(m => Number(m.pricing.prompt) === 0 && Number(m.pricing.completion) === 0);
+        } else if (filter === 'paid') {
+            result = result.filter(m => Number(m.pricing.prompt) > 0 || Number(m.pricing.completion) > 0);
+        }
+
+        // 2. Filter by Search Query
+        if (searchQuery.trim()) {
+            const query = searchQuery.toLowerCase();
+            result = result.filter(m =>
+                m.name.toLowerCase().includes(query) ||
+                m.id.toLowerCase().includes(query)
+            );
+        }
+
+        // 3. Sort: Selected models first
+        result.sort((a, b) => {
+            const aSelected = selectedModels.includes(a.id);
+            const bSelected = selectedModels.includes(b.id);
+            if (aSelected && !bSelected) return -1;
+            if (!aSelected && bSelected) return 1;
+            return 0; // Maintain original order otherwise
+        });
+
+        setFilteredModels(result);
+    }, [models, filter, searchQuery, selectedModels]);
 
     // Load selection from storage
     useEffect(() => {
@@ -94,7 +109,6 @@ export default function ModelsPage() {
             newSelection = newSelection.filter(m => m !== id);
         } else {
             if (newSelection.length >= MAX_MODELS) {
-                // Cannot select more
                 return;
             }
             newSelection.push(id);
@@ -139,34 +153,48 @@ export default function ModelsPage() {
                 </div>
             )}
 
-            <div className="flex items-center justify-between sticky top-0 bg-gray-50 dark:bg-gray-900 z-10 py-4 border-b border-gray-200 dark:border-gray-800">
-                <div className="flex items-center space-x-2">
+            <div className="sticky top-0 bg-gray-50 dark:bg-gray-900 z-10 py-4 border-b border-gray-200 dark:border-gray-800 space-y-4">
+                {/* Search Bar */}
+                <div className="relative">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-5 w-5 text-gray-400" />
+                    <input
+                        type="text"
+                        placeholder="Search models by name or ID..."
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        className="block w-full rounded-md border-0 py-2 pl-10 text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6 dark:bg-gray-800 dark:ring-gray-700 dark:text-white"
+                    />
+                </div>
+
+                <div className="flex items-center justify-between">
+                    <div className="flex items-center space-x-2">
+                        <button
+                            onClick={() => setFilter('all')}
+                            className={`px-3 py-1 rounded-full text-sm font-medium ${filter === 'all' ? 'bg-indigo-100 text-indigo-700' : 'text-gray-500 hover:bg-gray-100'}`}
+                        >
+                            All
+                        </button>
+                        <button
+                            onClick={() => setFilter('free')}
+                            className={`px-3 py-1 rounded-full text-sm font-medium ${filter === 'free' ? 'bg-green-100 text-green-700' : 'text-gray-500 hover:bg-gray-100'}`}
+                        >
+                            Free
+                        </button>
+                        <button
+                            onClick={() => setFilter('paid')}
+                            className={`px-3 py-1 rounded-full text-sm font-medium ${filter === 'paid' ? 'bg-blue-100 text-blue-700' : 'text-gray-500 hover:bg-gray-100'}`}
+                        >
+                            Paid
+                        </button>
+                    </div>
                     <button
-                        onClick={() => setFilter('all')}
-                        className={`px-3 py-1 rounded-full text-sm font-medium ${filter === 'all' ? 'bg-indigo-100 text-indigo-700' : 'text-gray-500 hover:bg-gray-100'}`}
+                        onClick={fetchModels}
+                        className="inline-flex items-center rounded-md bg-white px-3 py-2 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 hover:bg-gray-50 dark:bg-gray-700 dark:text-white dark:ring-gray-600"
                     >
-                        All
-                    </button>
-                    <button
-                        onClick={() => setFilter('free')}
-                        className={`px-3 py-1 rounded-full text-sm font-medium ${filter === 'free' ? 'bg-green-100 text-green-700' : 'text-gray-500 hover:bg-gray-100'}`}
-                    >
-                        Free
-                    </button>
-                    <button
-                        onClick={() => setFilter('paid')}
-                        className={`px-3 py-1 rounded-full text-sm font-medium ${filter === 'paid' ? 'bg-blue-100 text-blue-700' : 'text-gray-500 hover:bg-gray-100'}`}
-                    >
-                        Paid
+                        {loading ? <RefreshCw className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
+                        Fetch Models
                     </button>
                 </div>
-                <button
-                    onClick={fetchModels}
-                    className="inline-flex items-center rounded-md bg-white px-3 py-2 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-inset ring-gray-300 hover:bg-gray-50 dark:bg-gray-700 dark:text-white dark:ring-gray-600"
-                >
-                    {loading ? <RefreshCw className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
-                    Fetch Models
-                </button>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -185,8 +213,8 @@ export default function ModelsPage() {
                             key={model.id}
                             onClick={() => toggleSelect(model.id)}
                             className={`cursor-pointer relative flex flex-col justify-between rounded-lg border p-4 shadow-sm transition-all ${isSelected
-                                    ? 'border-indigo-600 ring-2 ring-indigo-600 bg-indigo-50 dark:bg-indigo-900/20'
-                                    : 'border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 hover:border-gray-400'
+                                ? 'border-indigo-600 ring-2 ring-indigo-600 bg-indigo-50 dark:bg-indigo-900/20'
+                                : 'border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 hover:border-gray-400'
                                 } ${!isSelected && selectedModels.length >= MAX_MODELS ? 'opacity-50 cursor-not-allowed' : ''}`}
                         >
                             {isSelected && (

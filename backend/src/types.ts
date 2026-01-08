@@ -36,14 +36,39 @@ export interface MultiChatRequest {
     prompt: string;
 }
 
+export interface MultiChatResponse {
+    requestId: string;
+    order: string[];
+    responses: Record<string, ModelResponse>;
+}
+
 export interface ModelResponse {
     status: 'success' | 'error';
     text?: string;
     error?: ApiError;
 }
 
-export interface MultiChatResponse {
-    requestId: string;
-    order: string[];
-    responses: Record<string, ModelResponse>;
+// Phase 4: Evaluation
+export interface EvaluateRequest {
+    responses: Record<string, string>; // modelId -> text
+    evaluators: string[]; // modelIds of judges
+}
+
+export interface EvaluatorResult {
+    id: string; // Judge Model ID
+    status: 'valid' | 'invalid' | 'error';
+    reason?: string;
+    scores?: Record<string, number>; // Alias -> Score
+    top2?: string[]; // Aliases
+    winner?: string; // Alias
+}
+
+export interface EvaluateResponse {
+    perEvaluator: Record<string, EvaluatorResult>;
+    final: {
+        scores: Record<string, number>;
+        top2: string[];
+        winner: string;
+    };
+    aliasMap: Record<string, string>; // Alias (A) -> ModelID
 }

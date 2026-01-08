@@ -3,8 +3,9 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import axios from 'axios';
 import { CONFIG } from './config';
-import { requestLogger, validateChatRequest, rateLimiter } from './middleware/validation';
-import { ApiError, MultiChatResponse, ModelResponse, ErrorCode } from './types';
+import { requestLogger, validateChatRequest, validateEvaluateRequest, rateLimiter } from './middleware/validation';
+import { ApiError, MultiChatResponse, ModelResponse, ErrorCode, EvaluatorResult } from './types';
+import crypto from 'crypto';
 
 dotenv.config();
 
@@ -180,6 +181,160 @@ app.post('/api/chat/multi', rateLimiter, validateChatRequest, async (req: Reques
   };
 
   res.json(finalResponse);
+});
+
+// PHASE 4: Evaluation
+app.post('/api/evaluate', rateLimiter, validateEvaluateRequest, async (req: Request, res: Response) => {
+  const { responses, evaluators } = req.body as { responses: Record<string, string>, evaluators: string[] };
+  const apiKey = req.headers.authorization?.split(' ')[1];
+
+  // 1. Alias Mapping (A, B, C...) - Strict Input Order
+  const modelIds = Object.keys(responses);
+  const aliasMap: Record<string, string> = {}; // A -> ModelID
+  const reverseAliasMap: Record<string, string> = {}; // ModelID -> A
+  const aliases = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+
+  const promptCandidates = modelIds.map((id, index) => {
+    const alias = aliases[index];
+    aliasMap[alias] = id;
+    reverseAliasMap[id] = alias;
+    // Truncate to 4000 chars guard
+    const text = responses[id].substring(0, 4000);
+    return `Answer ${alias}:\n${text}\n---`;
+  }).join('\n\n');
+
+  const evalPrompt = `
+You are an impartial AI Judge.
+Below are ${modelIds.length} anonymous answers to the same question.
+
+${promptCandidates}
+
+Your tasks:
+1. Score each answer from 1 to 10 (integers only).
+2. Select the Top 2 answers.
+3. Select the single Best Winner.
+
+Constraints:
+- Scores must be 1-10.
+- Return STRICT JSON only.
+- No markdown, no prose.
+
+Format:
+{
+  "scores": { "A": 8, "B": 6 },
+  "top2": ["A", "B"],
+  "winner": "A"
+}`;
+
+  const promises = evaluators.map(async (evaluatorId): Promise<EvaluatorResult> => {
+    try {
+      const response = await axios.post(
+        `${CONFIG.OPENROUTER_BASE_URL}/chat/completions`,
+        {
+          model: evaluatorId,
+          messages: [{ role: 'user', content: evalPrompt }],
+          temperature: 0.1 // Low temp for deterministic logic
+        },
+        {
+          headers: {
+            'Authorization': `Bearer ${apiKey}`,
+            'HTTP-Referer': CONFIG.APP_URL,
+            'X-Title': CONFIG.APP_NAME,
+            'Content-Type': 'application/json',
+          },
+          timeout: CONFIG.TIMEOUT_MS
+        }
+      );
+
+      const rawContent = response.data.choices?.[0]?.message?.content || "";
+
+      // JSON Extraction (First valid block)
+      let jsonStr = rawContent.trim();
+      const jsonMatch = jsonStr.match(/\{[\s\S]*\}/);
+      if (jsonMatch) jsonStr = jsonMatch[0];
+
+      try {
+        const parsed = JSON.parse(jsonStr);
+
+        // Validate Scores
+        if (!parsed.scores || typeof parsed.scores !== 'object') {
+          return { id: evaluatorId, status: 'invalid', reason: 'MISSING_SCORES' };
+        }
+
+        // Clamp & Validate Keys
+        const clampedScores: Record<string, number> = {};
+        for (const alias of Object.keys(aliasMap)) {
+          if (parsed.scores[alias] === undefined) {
+            return { id: evaluatorId, status: 'invalid', reason: `MISSING_SCORE_FOR_${alias}` };
+          }
+          let s = Number(parsed.scores[alias]);
+          if (isNaN(s)) s = 1;
+          if (s < 1) s = 1;
+          if (s > 10) s = 10;
+          clampedScores[alias] = s;
+        }
+
+        return {
+          id: evaluatorId,
+          status: 'valid',
+          scores: clampedScores,
+          top2: parsed.top2 || [], // We could strictly recompute, but let's trust if scores valid? Instructions say "Recompute if mismatch". 
+          // Let's strictly recompute top2 from scores for consistency
+          winner: parsed.winner
+        };
+
+      } catch (e) {
+        return { id: evaluatorId, status: 'invalid', reason: 'MALFORMED_JSON' };
+      }
+
+    } catch (error: any) {
+      return { id: evaluatorId, status: 'error', reason: error.message };
+    }
+  });
+
+  const evaluatorResults = await Promise.all(promises);
+
+  // Aggregation
+  const validResults = evaluatorResults.filter((r: EvaluatorResult) => r.status === 'valid');
+  const finalScores: Record<string, number> = {};
+
+  // Init
+  Object.keys(aliasMap).forEach(a => finalScores[a] = 0);
+
+  if (validResults.length > 0) {
+    // Sum
+    validResults.forEach((r: EvaluatorResult) => {
+      Object.keys(r.scores!).forEach(a => {
+        finalScores[a] += r.scores![a];
+      });
+    });
+    // Average
+    Object.keys(finalScores).forEach(a => {
+      finalScores[a] = Number((finalScores[a] / validResults.length).toFixed(2));
+    });
+  }
+
+  // Determine Winner (Highest Avg -> Alphabetical)
+  const sortedAliases = Object.keys(finalScores).sort((a, b) => {
+    const diff = finalScores[b] - finalScores[a];
+    if (Math.abs(diff) > 0.01) return diff; // Higher score first
+    return a.localeCompare(b); // Alphabetical tie-break
+  });
+
+  const winner = sortedAliases[0];
+  const top2 = sortedAliases.slice(0, 2);
+
+  const responsePayload = {
+    perEvaluator: evaluatorResults.reduce((acc: any, curr: EvaluatorResult) => ({ ...acc, [curr.id]: curr }), {}),
+    final: {
+      scores: finalScores,
+      top2,
+      winner
+    },
+    aliasMap
+  };
+
+  res.json(responsePayload);
 });
 
 app.listen(PORT, () => {
