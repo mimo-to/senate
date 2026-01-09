@@ -74,3 +74,20 @@ export interface EvaluateResponse {
     };
     aliasMap: Record<string, string>; // Alias (A) -> ModelID
 }
+
+// Phase 6: Synthesis
+export interface SynthesizeRequest {
+    primary: string;
+    secondary: string;
+    synthModel: { id: string, provider: string };
+    keyring: Record<string, string>;
+}
+
+export interface SynthesizeResponse {
+    status: 'success' | 'error';
+    finalAnswer?: string;
+    fallback?: boolean;
+    fallbackReason?: string;
+    fallbackSource?: 'primary' | 'secondary' | 'none';
+    error?: ApiError;
+}

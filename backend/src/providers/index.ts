@@ -11,6 +11,7 @@ export interface ChatParams {
     prompt: string;
     maxTokens?: number;
     temperature: number;
+    top_p?: number;
     mode: 'reasoning' | 'evaluation' | 'synthesis'; // Explicit Mode
 }
 
