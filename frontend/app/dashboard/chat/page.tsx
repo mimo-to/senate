@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
-import { Send, StopCircle, X, AlertOctagon, CheckCircle2, Loader2, Maximize2, Scale, Gavel, Trophy, ChevronDown, ChevronUp, Search, Play, Settings2, Users, FileText, Vote } from 'lucide-react';
+import { Send, StopCircle, X, AlertOctagon, CheckCircle2, Loader2, Maximize2, Scale, Gavel, Trophy, ChevronDown, ChevronUp, Search, Play, Settings2, Users, FileText, Vote, Sparkles, RefreshCcw, Info, Columns } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { Panel, Group as PanelGroup, Separator as PanelResizeHandle } from 'react-resizable-panels';
 
@@ -51,10 +51,10 @@ export default function ChatPage() {
 
     // State
     const [selectedModels, setSelectedModels] = useState<SelectedModel[]>([]);
-    const [selectedEvaluators, setSelectedEvaluators] = useState<SelectedModel[]>([]); 
+    const [selectedEvaluators, setSelectedEvaluators] = useState<SelectedModel[]>([]);
     const [selectedSynthesisModel, setSelectedSynthesisModel] = useState<SelectedModel | null>(null);
     const [allModels, setAllModels] = useState<EvaluatorModel[]>([]);
-    
+
     const [isSetupComplete, setIsSetupComplete] = useState(false);
 
     // Results
@@ -67,6 +67,19 @@ export default function ChatPage() {
     const [evalResults, setEvalResults] = useState<EvaluatorResponse | null>(null);
     const [isEvaluating, setIsEvaluating] = useState(false);
     const [evalError, setEvalError] = useState('');
+
+    // Synthesis State
+    const [synthesisResult, setSynthesisResult] = useState<string | null>(null);
+    const [isSynthesizing, setIsSynthesizing] = useState(false);
+    const [synthError, setSynthError] = useState('');
+    const [isFallback, setIsFallback] = useState(false);
+
+    // View State
+    // View State
+    const [viewMode, setViewMode] = useState<'focus' | 'deliberation'>('deliberation');
+    const decreeScrollRef = useRef<HTMLDivElement>(null);
+    const deliberationPanelRef = useRef<HTMLDivElement>(null);
+    const savedScrollPos = useRef<number>(0);
 
     const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -119,6 +132,13 @@ export default function ChatPage() {
         fetchModels();
     }, [router]);
 
+    // Consistency Check: If final answer exists (e.g. from hydration), ensure focus
+    useEffect(() => {
+        if (synthesisResult && viewMode === 'deliberation') {
+            setViewMode('focus');
+        }
+    }, [synthesisResult]); // Minimal dependency to avoid loops
+
     const handleStop = () => {
         if (abortControllerRef.current) {
             abortControllerRef.current.abort();
@@ -137,10 +157,6 @@ export default function ChatPage() {
     };
 
     const removePanel = (modelId: string) => {
-        // Only allow removing if we haven't locked session? 
-        // User said "No mid-chat reconfiguration". So removing panels might be restricted too.
-        // But for now, let's allow closing a panel if it errors out or something, but maybe prevent adding new ones.
-        // Or better, disable closing if session is locked.
         if (isGlobalLoading) return;
         const newModels = selectedModels.filter(m => m.id !== modelId);
         setSelectedModels(newModels);
@@ -155,6 +171,15 @@ export default function ChatPage() {
 
         setEvalResults(null);
         setEvalError('');
+        setSynthesisResult(null);
+        setSynthError('');
+        setResponseOrder([]); // Reset Order
+        setIsFallback(false);
+        setViewMode('deliberation'); // Reset to deliberation
+
+        // Reset scroll refs if possible
+        if (deliberationPanelRef.current) deliberationPanelRef.current.scrollTop = 0;
+        if (decreeScrollRef.current) decreeScrollRef.current.scrollTop = 0;
 
         setIsGlobalLoading(true);
         setResults(prev => {
@@ -226,14 +251,10 @@ export default function ChatPage() {
             });
 
             if (Object.keys(responsesPayload).length < 2) {
-                // If checking logic allows 1 model? Usually evaluation compares.
-                // Re-reading user: "evaluator votes for highest-scored...". Might work with 1 model but pointless.
-                // Assuming >= 2 reasoning models is typical.
                 if (selectedModels.length > 1) {
-                     throw new Error("Need at least 2 successful responses to evaluate.");
+                    throw new Error("Need at least 2 successful responses to evaluate.");
                 } else {
-                     // Allow single model eval? Maybe not.
-                     throw new Error("Need at least 2 models for evaluation.");
+                    throw new Error("Need at least 2 models for evaluation.");
                 }
             }
 
@@ -264,6 +285,111 @@ export default function ChatPage() {
         }
     };
 
+    const handleSynthesize = async () => {
+        if (!selectedSynthesisModel || !evalResults) return;
+        if (isSynthesizing) return;
+
+        setIsSynthesizing(true);
+        // Do NOT clear synthesisResult immediately if extending focus, but for clarity let's just show loading spinner on button
+        // However, user requested: "Clear finalAnswer" 
+        setSynthesisResult(null);
+        setSynthError('');
+        setIsFallback(false);
+
+        try {
+            const top2Aliases = evalResults.final.top2;
+            if (top2Aliases.length < 2) throw new Error("Need at least 2 top answers for synthesis.");
+
+            const primaryAlias = top2Aliases[0];
+            const secondaryAlias = top2Aliases[1];
+            const primaryModelId = evalResults.aliasMap[primaryAlias];
+            const secondaryModelId = evalResults.aliasMap[secondaryAlias];
+
+            const primaryText = results[primaryModelId]?.text;
+            const secondaryText = results[secondaryModelId]?.text;
+
+            if (!primaryText || !secondaryText) throw new Error("Could not find text for top 2 models.");
+
+            const res = await fetch('http://localhost:3001/api/synthesize', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer senate-session'
+                },
+                body: JSON.stringify({
+                    keyring,
+                    primary: primaryText,
+                    secondary: secondaryText,
+                    synthModel: {
+                        id: selectedSynthesisModel.id,
+                        provider: selectedSynthesisModel.providerId
+                    }
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error?.message || 'Synthesis Failed');
+
+            setSynthesisResult(data.finalAnswer);
+            setViewMode('focus'); // Auto-focus final answer
+
+            // Scroll to top of decree
+            setTimeout(() => {
+                if (decreeScrollRef.current) {
+                    decreeScrollRef.current.scrollTop = 0;
+                }
+            }, 100);
+
+            if (data.fallback) {
+                setIsFallback(true);
+                // Fallback Reason formatting
+                let reason = data.fallbackReason || 'Unknown Fallback';
+                if (data.fallbackSource && data.fallbackSource !== 'none') {
+                    // The backend message is slightly messy: "REASON (Using Secondary)"
+                    // We can rely on fallbackSource for the Label
+                }
+                setSynthError(reason);
+            }
+
+        } catch (e: any) {
+            setSynthError(e.message);
+        } finally {
+            setIsSynthesizing(false);
+        }
+    };
+
+    // Keyboard Shortcuts
+    useEffect(() => {
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (!synthesisResult) return;
+            if (e.isComposing) return; // Ignore IME
+            // Ignore if typing in an input
+            if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || (e.target as HTMLElement).isContentEditable) return;
+
+            if (e.key.toLowerCase() === 'f') setViewMode('focus');
+            if (e.key.toLowerCase() === 'd') setViewMode('deliberation');
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [synthesisResult]);
+
+    // Scroll Restoration & Logic
+    useEffect(() => {
+        if (viewMode === 'focus') {
+            // Save Scroll
+            if (deliberationPanelRef.current) {
+                savedScrollPos.current = deliberationPanelRef.current.scrollTop;
+            }
+        } else {
+            // Restore Scroll
+            // Need small timeout for layout shift
+            setTimeout(() => {
+                if (deliberationPanelRef.current) {
+                    deliberationPanelRef.current.scrollTop = savedScrollPos.current;
+                }
+            }, 50);
+        }
+    }, [viewMode]);
+
     const modelsToRender = selectedModels;
     const isReasoningComplete = selectedModels.length > 0 && selectedModels.every(m => results[m.id]?.status !== 'loading' && results[m.id]?.status !== 'idle');
     const hasEnoughResponses = modelsToRender.filter(m => results[m.id]?.status === 'success').length >= 2;
@@ -291,7 +417,7 @@ export default function ChatPage() {
         setSelectedSynthesisModel(prev => (prev?.id === model.id ? null : { id: model.id, providerId: model.providerId }));
     };
 
-    const isSetupValid = 
+    const isSetupValid =
         selectedModels.length >= 1 &&
         selectedEvaluators.length >= 1 &&
         selectedSynthesisModel !== null;
@@ -308,7 +434,7 @@ export default function ChatPage() {
                             </h1>
                             <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">Configure your Council for this session.</p>
                         </div>
-                        <button 
+                        <button
                             onClick={() => setIsSetupComplete(true)}
                             disabled={!isSetupValid}
                             className={`px-6 py-2.5 rounded-lg font-bold text-white shadow-lg transition-all flex items-center ${isSetupValid ? 'bg-indigo-600 hover:bg-indigo-700 hover:scale-105' : 'bg-gray-300 dark:bg-gray-700 cursor-not-allowed opacity-50'}`}
@@ -330,7 +456,7 @@ export default function ChatPage() {
                             </div>
                             <div className="flex-1 overflow-y-auto p-4 space-y-2">
                                 {allModels.map(m => (
-                                    <div key={`reason-${m.id}`} onClick={() => toggleReasoningModel(m)} 
+                                    <div key={`reason-${m.id}`} onClick={() => toggleReasoningModel(m)}
                                         className={`p-3 rounded-lg border cursor-pointer transition-all ${selectedModels.some(s => s.id === m.id) ? 'bg-indigo-100 border-indigo-500 ring-1 ring-indigo-500 dark:bg-indigo-900/40' : 'bg-white border-gray-200 hover:border-indigo-300 dark:bg-gray-800 dark:border-gray-700'}`}>
                                         <div className="font-medium text-sm truncate" title={m.name}>{m.name}</div>
                                         <div className="text-[10px] text-gray-400 truncate">{m.id}</div>
@@ -350,7 +476,7 @@ export default function ChatPage() {
                             </div>
                             <div className="flex-1 overflow-y-auto p-4 space-y-2">
                                 {allModels.map(m => (
-                                    <div key={`eval-${m.id}`} onClick={() => toggleEvaluatorModel(m)} 
+                                    <div key={`eval-${m.id}`} onClick={() => toggleEvaluatorModel(m)}
                                         className={`p-3 rounded-lg border cursor-pointer transition-all ${selectedEvaluators.some(s => s.id === m.id) ? 'bg-rose-100 border-rose-500 ring-1 ring-rose-500 dark:bg-rose-900/40' : 'bg-white border-gray-200 hover:border-rose-300 dark:bg-gray-800 dark:border-gray-700'}`}>
                                         <div className="font-medium text-sm truncate" title={m.name}>{m.name}</div>
                                         <div className="text-[10px] text-gray-400 truncate">{m.id}</div>
@@ -370,7 +496,7 @@ export default function ChatPage() {
                             </div>
                             <div className="flex-1 overflow-y-auto p-4 space-y-2">
                                 {allModels.map(m => (
-                                    <div key={`synth-${m.id}`} onClick={() => toggleSynthesisModel(m)} 
+                                    <div key={`synth-${m.id}`} onClick={() => toggleSynthesisModel(m)}
                                         className={`p-3 rounded-lg border cursor-pointer transition-all ${selectedSynthesisModel?.id === m.id ? 'bg-emerald-100 border-emerald-500 ring-1 ring-emerald-500 dark:bg-emerald-900/40' : 'bg-white border-gray-200 hover:border-emerald-300 dark:bg-gray-800 dark:border-gray-700'}`}>
                                         <div className="font-medium text-sm truncate" title={m.name}>{m.name}</div>
                                         <div className="text-[10px] text-gray-400 truncate">{m.id}</div>
@@ -391,129 +517,203 @@ export default function ChatPage() {
                 <div className="bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 p-2 flex items-center justify-between z-10 shadow-sm relative">
                     <div className="flex items-center space-x-4">
                         <div className="flex items-center space-x-2 text-sm text-gray-400">
-                             <Gavel className="h-3 w-3" />
-                             <span>{selectedEvaluators.length} Judges Active</span>
+                            <Gavel className="h-3 w-3" />
+                            <span>{selectedEvaluators.length} Judges Active</span>
                         </div>
 
                         <button
                             onClick={handleEvaluate}
-                            disabled={!isReasoningComplete || !hasEnoughResponses || isEvaluating || !!evalResults}
+                            disabled={!isReasoningComplete || !hasEnoughResponses || isEvaluating || !!evalResults || !!synthesisResult} // Disable if synthesized
                             className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white px-4 py-1.5 rounded-md text-sm font-medium flex items-center transition-all shadow-sm"
                         >
                             {isEvaluating ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-2" /> : <Scale className="h-3.5 w-3.5 mr-2" />}
                             Run Council Vote
                         </button>
 
+                        {/* Synthesis Button - Allows Re-running now */}
+                        {evalResults && (
+                            <button
+                                onClick={handleSynthesize}
+                                disabled={isSynthesizing}
+                                className={`px-4 py-1.5 rounded-md text-sm font-medium flex items-center transition-all shadow-sm animate-in zoom-in duration-300 ${synthesisResult
+                                    ? 'bg-white border border-emerald-500 text-emerald-600 hover:bg-emerald-50 dark:bg-gray-800 dark:hover:bg-emerald-900/20'
+                                    : 'bg-emerald-600 hover:bg-emerald-700 text-white'}`}
+                            >
+                                {isSynthesizing ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-2" /> : (synthesisResult ? <RefreshCcw className="h-3.5 w-3.5 mr-2" /> : <Sparkles className="h-3.5 w-3.5 mr-2" />)}
+                                {synthesisResult ? 'Re-Synthesize' : 'Synthesize Final Answer'}
+                            </button>
+                        )}
+
+
                         {evalError && <span className="text-xs text-red-500 font-medium bg-red-50 px-2 py-1 rounded border border-red-100">{evalError}</span>}
+                        {synthError && <span className="text-xs text-red-500 font-medium bg-red-50 px-2 py-1 rounded border border-red-100">{synthError}</span>}
                     </div>
 
                     {evalResults && (
                         <div className="flex items-center space-x-4 animate-in fade-in slide-in-from-right-4 duration-500">
-                            <div className="text-xs font-bold text-green-700 dark:text-green-400 flex items-center bg-green-50 dark:bg-green-900/20 px-3 py-1.5 rounded-full border border-green-200 dark:border-green-800 shadow-sm">
+                            <div
+                                className="text-xs font-bold text-green-700 dark:text-green-400 flex items-center bg-green-50 dark:bg-green-900/20 px-3 py-1.5 rounded-full border border-green-200 dark:border-green-800 shadow-sm cursor-help relative group"
+                                title="Winner selected based on highest votes. Ties broken by average score."
+                            >
                                 <Trophy className="h-3.5 w-3.5 mr-1.5 text-yellow-500" />
                                 Winner: Alias {evalResults.final.winner} ({evalResults.final.votes[evalResults.final.winner]} votes)
+
+                                {/* Tie-Break Indicator */}
+                                {evalResults.final.top2.length >= 2 &&
+                                    evalResults.final.votes[evalResults.final.top2[0]] === evalResults.final.votes[evalResults.final.top2[1]] && (
+                                        <div className="absolute top-full mt-2 left-1/2 -translate-x-1/2 w-48 bg-gray-900 text-white text-[10px] p-2 rounded shadow-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-50 text-center">
+                                            Tie resolved by Average Score
+                                        </div>
+                                    )}
                             </div>
                         </div>
                     )}
                 </div>
             )}
 
-            <div className="flex-1 w-full overflow-hidden relative bg-gray-50 dark:bg-gray-900">
-                {modelsToRender.length > 0 ? (
-                    <PanelGroup className="h-full w-full">
-                        {modelsToRender.map((model, index) => {
-                            const modelId = model.id;
-                            const aliasIndex = responseOrder.indexOf(modelId);
-                            const alias = evalResults ? Object.keys(evalResults.aliasMap).find(key => evalResults.aliasMap[key] === modelId) : (aliasIndex >= 0 ? String.fromCharCode(65 + aliasIndex) : '?');
-                            
-                            const voteCount = evalResults?.final.votes[alias!] || 0;
-                            const isWinner = evalResults?.final.winner === alias;
+            <div className="flex-1 w-full overflow-hidden relative bg-gray-50 dark:bg-gray-900 flex flex-row">
+                {/* Main Models Panel */}
+                <div ref={deliberationPanelRef} className={`transition-all duration-300 overflow-y-auto overflow-x-hidden ${synthesisResult ? 'w-2/3' : 'w-full'} ${viewMode === 'focus' ? 'hidden' : ''}`}>
+                    {modelsToRender.length > 0 ? (
+                        <PanelGroup className="h-full w-full">
+                            {modelsToRender.map((model, index) => {
+                                const modelId = model.id;
+                                const aliasIndex = responseOrder.indexOf(modelId);
+                                const alias = evalResults ? Object.keys(evalResults.aliasMap).find(key => evalResults.aliasMap[key] === modelId) : (aliasIndex >= 0 ? String.fromCharCode(65 + aliasIndex) : '?');
 
-                            return (
-                                <div key={modelId} style={{ display: 'contents' }}>
-                                    <Panel defaultSize={100 / modelsToRender.length} minSize={5} className="flex flex-col border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-800 relative group">
-                                        <div className="flex flex-col border-b border-gray-100 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-900/30">
-                                            <div className="flex items-center justify-between p-3">
-                                                <div className="flex items-center space-x-2 min-w-0">
-                                                    <span className="font-semibold text-xs uppercase tracking-wider text-gray-600 dark:text-gray-400 truncate max-w-[140px]" title={modelId}>
-                                                        {modelId}
-                                                    </span>
-                                                    {results[modelId]?.status === 'loading' && <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />}
-                                                    {results[modelId]?.status === 'success' && <CheckCircle2 className="h-3 w-3 text-emerald-500" />}
-                                                    {results[modelId]?.status === 'error' && <AlertOctagon className="h-3 w-3 text-rose-500" />}
+                                const voteCount = evalResults?.final.votes[alias!] || 0;
+                                const isWinner = evalResults?.final.winner === alias;
+                                const isTop2 = evalResults?.final.top2.includes(alias!);
+
+                                return (
+                                    <div key={modelId} style={{ display: 'contents' }}>
+                                        <Panel defaultSize={100 / modelsToRender.length} minSize={5} className={`flex flex-col border-r border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-800 relative group ${isTop2 && synthesisResult ? 'bg-indigo-50/30' : ''}`}>
+                                            <div className="flex flex-col border-b border-gray-100 dark:border-gray-700 bg-gray-50/50 dark:bg-gray-900/30">
+                                                <div className="flex items-center justify-between p-3">
+                                                    <div className="flex items-center space-x-2 min-w-0">
+                                                        <span className="font-semibold text-xs uppercase tracking-wider text-gray-600 dark:text-gray-400 truncate max-w-[140px]" title={modelId}>
+                                                            {modelId}
+                                                        </span>
+                                                        {results[modelId]?.status === 'loading' && <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />}
+                                                        {results[modelId]?.status === 'success' && <CheckCircle2 className="h-3 w-3 text-emerald-500" />}
+                                                        {results[modelId]?.status === 'error' && <AlertOctagon className="h-3 w-3 text-rose-500" />}
+                                                    </div>
+                                                    {!isGlobalLoading && (
+                                                        <button onClick={() => removePanel(modelId)} className="text-gray-300 hover:text-rose-500 p-1 rounded-md hover:bg-rose-50 dark:hover:bg-rose-900/20 transition-colors">
+                                                            <X className="h-3 w-3" />
+                                                        </button>
+                                                    )}
                                                 </div>
-                                                {/* No close button in this mode? "No mid-chat reconfiguration" */}
-                                                {!isGlobalLoading && (
-                                                    <button onClick={() => removePanel(modelId)} className="text-gray-300 hover:text-rose-500 p-1 rounded-md hover:bg-rose-50 dark:hover:bg-rose-900/20 transition-colors">
-                                                        <X className="h-3 w-3" />
-                                                    </button>
+
+                                                {evalResults && alias && (
+                                                    <div className="px-3 pb-2 flex flex-wrap gap-2 items-center text-[10px] animate-in slide-in-from-top-1">
+                                                        <div className="bg-gray-800 text-white font-bold tracking-wider px-1.5 py-0.5 rounded border border-gray-600">
+                                                            ALIAS {alias}
+                                                        </div>
+                                                        {isWinner && (
+                                                            <div className="bg-yellow-400 text-yellow-950 font-bold px-1.5 py-0.5 rounded flex items-center border border-yellow-500/50">
+                                                                <Trophy className="h-3 w-3 mr-1" /> WINNER
+                                                            </div>
+                                                        )}
+
+                                                        {/* Vote Count Badge */}
+                                                        <div className={`font-bold px-1.5 py-0.5 rounded border flex items-center ${isWinner ? 'bg-indigo-100 text-indigo-800 border-indigo-200' : 'bg-gray-100 text-gray-600 border-gray-200'}`}>
+                                                            <Vote className="h-3 w-3 mr-1" />
+                                                            {voteCount} Votes
+                                                        </div>
+
+                                                        {isTop2 && (
+                                                            <div className="bg-blue-100 text-blue-800 font-bold px-1.5 py-0.5 rounded border border-blue-200">
+                                                                Top 2
+                                                            </div>
+                                                        )}
+
+                                                        <div className="bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 font-bold px-1.5 py-0.5 rounded border border-gray-200 dark:border-gray-600 font-mono">
+                                                            Score: {evalResults.final.scores[alias]}
+                                                        </div>
+                                                    </div>
                                                 )}
                                             </div>
 
-                                            {evalResults && alias && (
-                                                <div className="px-3 pb-2 flex flex-wrap gap-2 items-center text-[10px] animate-in slide-in-from-top-1">
-                                                    <div className="bg-gray-800 text-white font-bold tracking-wider px-1.5 py-0.5 rounded border border-gray-600">
-                                                        ALIAS {alias}
+                                            <div className="flex-1 p-4 overflow-y-auto font-mono text-sm leading-relaxed text-gray-800 dark:text-gray-300 whitespace-pre-wrap scrollbar-thin scrollbar-thumb-gray-200 dark:scrollbar-thumb-gray-700">
+                                                {results[modelId]?.status === 'loading' && (
+                                                    <div className="space-y-3 animate-pulse opacity-60">
+                                                        <div className="h-2 bg-gray-200 dark:bg-gray-700 rounded w-3/4"></div>
+                                                        <div className="h-2 bg-gray-200 dark:bg-gray-700 rounded w-1/2"></div>
+                                                        <div className="h-2 bg-gray-200 dark:bg-gray-700 rounded w-5/6"></div>
                                                     </div>
-                                                    {isWinner && (
-                                                        <div className="bg-yellow-400 text-yellow-950 font-bold px-1.5 py-0.5 rounded flex items-center border border-yellow-500/50">
-                                                            <Trophy className="h-3 w-3 mr-1" /> WINNER
+                                                )}
+
+                                                {results[modelId]?.text}
+
+                                                {results[modelId]?.status === 'error' && (
+                                                    <div className="rounded-lg bg-rose-50 p-3 border border-rose-100 dark:bg-rose-900/10 dark:border-rose-900/20 max-w-full">
+                                                        <div className="flex flex-col gap-2">
+                                                            <div className="flex items-center text-rose-700 dark:text-rose-400">
+                                                                <AlertOctagon className="h-4 w-4 mr-2 shrink-0" />
+                                                                <span className="text-xs font-bold font-mono uppercase truncate">
+                                                                    {results[modelId]?.error?.code || 'ERROR'}
+                                                                </span>
+                                                            </div>
+                                                            <p className="text-xs text-rose-600 dark:text-rose-400/80 leading-relaxed font-mono break-all whitespace-pre-wrap">
+                                                                {results[modelId]?.error?.message}
+                                                            </p>
                                                         </div>
-                                                    )}
-                                                    
-                                                    {/* Vote Count Badge */}
-                                                    <div className={`font-bold px-1.5 py-0.5 rounded border flex items-center ${isWinner ? 'bg-indigo-100 text-indigo-800 border-indigo-200' : 'bg-gray-100 text-gray-600 border-gray-200'}`}>
-                                                        <Vote className="h-3 w-3 mr-1" />
-                                                        {voteCount} Votes
                                                     </div>
+                                                )}
+                                            </div>
+                                        </Panel>
+                                        {index < modelsToRender.length - 1 && (
+                                            <PanelResizeHandle className="w-2 hover:bg-indigo-500/10 transition-colors cursor-col-resize z-50 flex justify-center items-center outline-none bg-transparent">
+                                                <div className="w-[1px] h-full bg-gray-200 dark:bg-gray-700 transition-all group-hover:bg-indigo-400 group-hover:w-[2px]" />
+                                            </PanelResizeHandle>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </PanelGroup>
+                    ) : (
+                        <div className="flex items-center justify-center h-full text-gray-400">Please complete setup</div>
+                    )}
+                </div>
 
-                                                    <div className="bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 font-bold px-1.5 py-0.5 rounded border border-gray-200 dark:border-gray-600 font-mono">
-                                                        Score: {evalResults.final.scores[alias]}
-                                                    </div>
-                                                </div>
-                                            )}
-                                        </div>
-
-                                        <div className="flex-1 p-4 overflow-y-auto font-mono text-sm leading-relaxed text-gray-800 dark:text-gray-300 whitespace-pre-wrap scrollbar-thin scrollbar-thumb-gray-200 dark:scrollbar-thumb-gray-700">
-                                            {results[modelId]?.status === 'loading' && (
-                                                <div className="space-y-3 animate-pulse opacity-60">
-                                                    <div className="h-2 bg-gray-200 dark:bg-gray-700 rounded w-3/4"></div>
-                                                    <div className="h-2 bg-gray-200 dark:bg-gray-700 rounded w-1/2"></div>
-                                                    <div className="h-2 bg-gray-200 dark:bg-gray-700 rounded w-5/6"></div>
-                                                </div>
-                                            )}
-
-                                            {results[modelId]?.text}
-
-                                            {results[modelId]?.status === 'error' && (
-                                                <div className="rounded-lg bg-rose-50 p-3 border border-rose-100 dark:bg-rose-900/10 dark:border-rose-900/20 max-w-full">
-                                                    <div className="flex flex-col gap-2">
-                                                        <div className="flex items-center text-rose-700 dark:text-rose-400">
-                                                            <AlertOctagon className="h-4 w-4 mr-2 shrink-0" />
-                                                            <span className="text-xs font-bold font-mono uppercase truncate">
-                                                                {results[modelId]?.error?.code || 'ERROR'}
-                                                            </span>
-                                                        </div>
-                                                        <p className="text-xs text-rose-600 dark:text-rose-400/80 leading-relaxed font-mono break-all whitespace-pre-wrap">
-                                                            {results[modelId]?.error?.message}
-                                                        </p>
-                                                    </div>
-                                                </div>
-                                            )}
-                                        </div>
-                                    </Panel>
-                                    {index < modelsToRender.length - 1 && (
-                                        <PanelResizeHandle className="w-2 hover:bg-indigo-500/10 transition-colors cursor-col-resize z-50 flex justify-center items-center outline-none bg-transparent">
-                                            <div className="w-[1px] h-full bg-gray-200 dark:bg-gray-700 transition-all group-hover:bg-indigo-400 group-hover:w-[2px]" />
-                                        </PanelResizeHandle>
-                                    )}
+                {/* Synthesis Result Panel */}
+                {synthesisResult && (
+                    <div className={`${viewMode === 'deliberation' ? 'w-1/3 border-l' : 'w-full'} border-gray-200 dark:border-gray-800 bg-emerald-50/30 dark:bg-emerald-900/10 flex flex-col animate-in slide-in-from-right duration-500 shadow-2xl z-20 transition-all`}>
+                        <div className={`p-3 border-b border-emerald-100 dark:border-emerald-900/30 bg-emerald-50 dark:bg-emerald-900/20 flex items-center justify-between ${viewMode === 'focus' ? 'py-4' : ''}`}>
+                            <div className="flex items-center space-x-2 text-emerald-800 dark:text-emerald-400 font-bold">
+                                <FileText className="h-4 w-4" />
+                                <span className={viewMode === 'focus' ? 'text-lg' : ''}>Senate Decree</span>
+                            </div>
+                            <div className="flex items-center space-x-3">
+                                <div className="text-[10px] text-gray-400 font-mono hidden sm:block">
+                                    via {selectedSynthesisModel?.id}
                                 </div>
-                            );
-                        })}
-                    </PanelGroup>
-                ) : (
-                    // Fallback should not happen if setup logic is correct, but just in case
-                     <div className="flex items-center justify-center h-full text-gray-400">Please complete setup</div>
+                                <button
+                                    onClick={() => setViewMode(viewMode === 'focus' ? 'deliberation' : 'focus')}
+                                    className="p-1.5 hover:bg-emerald-100 dark:hover:bg-emerald-800 rounded-md text-emerald-700 dark:text-emerald-400 transition-colors"
+                                    title={viewMode === 'deliberation' ? "Focus Final Answer (F)" : "Show Deliberation (D)"}
+                                >
+                                    {viewMode === 'deliberation' ? <Maximize2 className="h-4 w-4" /> : <Columns className="h-4 w-4" />}
+                                </button>
+                            </div>
+                        </div>
+                        {isFallback && (
+                            <div className="bg-amber-100 text-amber-800 text-xs px-4 py-2 border-b border-amber-200 flex items-center justify-between">
+                                <div className="flex items-center">
+                                    <AlertOctagon className="h-3 w-3 mr-2" />
+                                    <span>Fallback: {synthError.includes('Secondary') ? 'Secondary' : 'Primary'} Response Used.</span>
+                                </div>
+                                <span className="font-mono opacity-75 text-[10px]">{synthError.replace(' (Using Secondary)', '')}</span>
+                            </div>
+                        )}
+                        <div ref={decreeScrollRef} className="flex-1 p-6 overflow-y-auto font-serif text-base leading-relaxed text-gray-800 dark:text-gray-200 whitespace-pre-wrap max-w-4xl mx-auto w-full">
+                            {synthesisResult}
+                        </div>
+                        <div className="p-3 bg-emerald-50 dark:bg-emerald-900/20 border-t border-emerald-100 dark:border-emerald-900/30 text-center">
+                            <span className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">Final Consensus</span>
+                        </div>
+                    </div>
                 )}
             </div>
 
@@ -525,7 +725,7 @@ export default function ChatPage() {
                         rows={3}
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
-                         onKeyDown={(e) => {
+                        onKeyDown={(e) => {
                             if (e.key === 'Enter' && !e.shiftKey) {
                                 e.preventDefault();
                                 handleSubmit(e);

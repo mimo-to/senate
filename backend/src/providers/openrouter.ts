@@ -30,8 +30,8 @@ export class OpenRouterProvider implements ProviderAdapter {
     async chat(params: ChatParams): Promise<string> {
         const { apiKey, model, prompt, mode } = params;
 
-        // Strict Mode Temperature
-        const temperature = mode === 'evaluation' ? 0.1 : 0.7;
+        // Use params.temperature if provided, else default by mode
+        const temperature = params.temperature ?? (mode === 'evaluation' ? 0.1 : 0.7);
 
         try {
             const response = await axios.post(
@@ -40,7 +40,8 @@ export class OpenRouterProvider implements ProviderAdapter {
                     model: model,
                     messages: [{ role: 'user', content: prompt }],
                     temperature: temperature,
-                    max_tokens: MAX_TOKENS
+                    max_tokens: MAX_TOKENS,
+                    ...(params.top_p !== undefined && { top_p: params.top_p })
                 },
                 {
                     headers: {

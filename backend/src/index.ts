@@ -3,7 +3,7 @@ import express, { Request, Response } from 'express'; // Force Restart
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { CONFIG } from './config';
-import { requestLogger, validateChatRequest, validateEvaluateRequest, rateLimiter } from './middleware/validation';
+import { requestLogger, validateChatRequest, validateEvaluateRequest, validateSynthesizeRequest, rateLimiter } from './middleware/validation';
 import { ApiError, MultiChatResponse, ModelResponse, ErrorCode, EvaluatorResult } from './types';
 import crypto from 'crypto';
 import { getProvider } from './providers';
@@ -235,6 +235,98 @@ Constraints:
     res.status(400).json({ error: { code: error.code || 'INTERNAL_ERROR', message: error.message } });
   }
 });
+
+// ENDPOINT: Synthesis
+app.post('/api/synthesize', rateLimiter, validateSynthesizeRequest, async (req: Request, res: Response) => {
+  const { primary, secondary, synthModel, keyring } = req.body as {
+    primary: string,
+    secondary: string,
+    synthModel: { id: string, provider: string },
+    keyring: Record<string, string>
+  };
+
+  try {
+    const adapter = getProvider(synthModel.provider);
+    const apiKey = keyring[synthModel.provider];
+
+    if (adapter.requiresKey && !apiKey) {
+      res.status(401).json({ error: { code: 'MISSING_API_KEY', message: `Missing API Key for provider '${synthModel.provider}'` } });
+      return;
+    }
+
+    // Helper: Smart Truncate (Start + End)
+    const smartTruncate = (text: string, limit: number) => {
+      if (text.length <= limit) return text;
+      const keepStart = Math.floor(limit * 0.7);
+      const keepEnd = limit - keepStart - 100; // Buffer for '...'
+      return text.substring(0, keepStart) + '\n...[truncated]...\n' + text.substring(text.length - keepEnd);
+    };
+
+    const limit = CONFIG.MAX_SYNTHESIS_INPUT_CHARS;
+
+    const synthesisPrompt = `
+You are the Speaker of the Senate.
+Your task is to synthesize a final, authoritative answer by merging the best insights from two top-ranked responses efficiently.
+
+Primary Response:
+${smartTruncate(primary, limit)}
+
+Secondary Response:
+${smartTruncate(secondary, limit)}
+
+Instructions:
+1. Merge the strengths of both responses.
+2. If responses conflict, prefer the one with stronger logical justification (defaulting to Primary if ambiguous).
+3. Maintain a neutral, professional, single-voice tone.
+4. Do NOT use headings unless strictly necessary for structure.
+5. Do NOT mention "Primary", "Secondary", "Model A", "votes", "rankings", or "judges".
+6. Be concise but comprehensive.
+
+Your Final Answer:
+`;
+
+    // Deterministic Call
+    const finalAnswer = await adapter.chat({
+      apiKey,
+      model: synthModel.id,
+      prompt: synthesisPrompt,
+      temperature: 0, // Strict determinism
+      top_p: 1,       // No nucleus sampling randomness
+      mode: 'reasoning'
+    });
+
+    res.json({
+      status: 'success',
+      finalAnswer: finalAnswer.trim(),
+      fallback: false
+    });
+
+  } catch (error: any) {
+    console.error("Synthesis failed, falling back:", error);
+
+    let reason = 'UNKNOWN_ERROR';
+    if (error.code === 'TIMEOUT' || error.message?.includes('timeout')) reason = 'TIMEOUT';
+    else if (error.code === 'UNAUTHORIZED') reason = 'AUTH_ERROR';
+    else if (error.code === 'MODEL_NOT_FOUND') reason = 'INVALID_MODEL';
+    else if (error.code === 'PROVIDER_ERROR') reason = 'PROVIDER_ERROR';
+
+    // Fallback Principle: Primary -> Secondary -> Error
+    const hasPrimary = primary && primary.trim().length > 0;
+    const hasSecondary = secondary && secondary.trim().length > 0;
+
+    const fallbackSource = hasPrimary ? 'primary' : (hasSecondary ? 'secondary' : 'none');
+    const fallbackText = (hasPrimary ? primary : (hasSecondary ? secondary : "Error: No responses available for fallback."));
+
+    res.json({
+      status: 'success',
+      finalAnswer: fallbackText,
+      fallback: true,
+      fallbackReason: reason,
+      fallbackSource
+    });
+  }
+});
+
 
 // Global 404 Handler
 app.use((req, res) => {

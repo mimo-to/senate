@@ -126,6 +126,46 @@ export const validateEvaluateRequest = (req: Request, res: Response, next: NextF
     next();
 };
 
+// Phase 6: Synthesis Validation
+export const validateSynthesizeRequest = (req: Request, res: Response, next: NextFunction) => {
+    const { primary, secondary, synthModel, keyring } = req.body;
+
+    // 0. Base Validation
+    if (!keyring || typeof keyring !== 'object') {
+        res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Keyring object required' } });
+        return;
+    }
+
+    if (!primary || typeof primary !== 'string') {
+        res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Primary text required' } });
+        return;
+    }
+    if (!secondary || typeof secondary !== 'string') {
+        res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Secondary text required' } });
+        return;
+    }
+
+    if (!synthModel || typeof synthModel !== 'object') {
+        res.status(400).json({ error: { code: 'INVALID_REQUEST', message: 'Synthesis Model required' } });
+        return;
+    }
+
+    if (!synthModel.id || !synthModel.provider) {
+        res.status(400).json({ error: { code: 'INVALID_MODEL_STRUCTURE', message: 'Models must be objects with {id, provider}.' } });
+        return;
+    }
+
+    // Phase Boundary Guards (Strict)
+    const forbiddenKeys = ['scores', 'votes', 'ranking', 'evaluators', 'history', 'messages'];
+    const hasForbidden = Object.keys(req.body).some(k => forbiddenKeys.includes(k));
+    if (hasForbidden) {
+        res.status(400).json({ error: { code: 'PHASE_BOUNDARY_VIOLATION', message: 'Synthesis inputs only. Scores/History forbidden.' } });
+        return;
+    }
+
+    next();
+};
+
 export const rateLimiter = (req: Request, res: Response, next: NextFunction) => {
     const ip = req.ip || 'unknown';
     const now = Date.now();
