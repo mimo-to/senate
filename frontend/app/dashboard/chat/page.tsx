@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
-import { Send, StopCircle, X, AlertOctagon, CheckCircle2, Loader2, Maximize2, Scale, Gavel, Trophy, ChevronDown, ChevronUp, Search } from 'lucide-react';
+import { Send, StopCircle, X, AlertOctagon, CheckCircle2, Loader2, Maximize2, Scale, Gavel, Trophy, ChevronDown, ChevronUp, Search, Play, Settings2, Users, FileText, Vote } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { Panel, Group as PanelGroup, Separator as PanelResizeHandle } from 'react-resizable-panels';
 
@@ -27,6 +27,8 @@ interface EvaluatorResponse {
     perEvaluator: Record<string, EvaluatorResult>;
     final: {
         scores: Record<string, number>;
+        votes: Record<string, number>;
+        ranking: string[]; // Aliases
         top2: string[];
         winner: string;
     };
@@ -47,50 +49,35 @@ export default function ChatPage() {
     const router = useRouter();
     const [input, setInput] = useState('');
 
-    // CHANGED: State now holds objects with provider info
+    // State
     const [selectedModels, setSelectedModels] = useState<SelectedModel[]>([]);
+    const [selectedEvaluators, setSelectedEvaluators] = useState<SelectedModel[]>([]); 
+    const [selectedSynthesisModel, setSelectedSynthesisModel] = useState<SelectedModel | null>(null);
+    const [allModels, setAllModels] = useState<EvaluatorModel[]>([]);
+    
+    const [isSetupComplete, setIsSetupComplete] = useState(false);
 
-    // Results keyed by Model ID
+    // Results
     const [results, setResults] = useState<Record<string, ModelResponse>>({});
     const [responseOrder, setResponseOrder] = useState<string[]>([]);
     const [isGlobalLoading, setIsGlobalLoading] = useState(false);
     const [keyring, setKeyring] = useState<Record<string, string>>({});
 
     // Evaluation State
-    const [showEvaluators, setShowEvaluators] = useState(false);
-    const [availableEvaluators, setAvailableEvaluators] = useState<EvaluatorModel[]>([]);
-    const [selectedEvaluators, setSelectedEvaluators] = useState<SelectedModel[]>([]); // Objects now
     const [evalResults, setEvalResults] = useState<EvaluatorResponse | null>(null);
     const [isEvaluating, setIsEvaluating] = useState(false);
     const [evalError, setEvalError] = useState('');
-    const [evaluatorSearchTerm, setEvaluatorSearchTerm] = useState('');
 
     const abortControllerRef = useRef<AbortController | null>(null);
 
-    const dropdownRef = useRef<HTMLDivElement>(null);
-
-    // Initial Load & Auth Check
+    // Initial Load
     useEffect(() => {
-        // Handle click outside dropdown
-        const handleClickOutside = (event: MouseEvent) => {
-            if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
-                setShowEvaluators(false);
-            }
-        };
-
-        document.addEventListener('mousedown', handleClickOutside);
-        return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, []);
-
-    useEffect(() => {
-        // Load Keyring
         const storedKeyring = sessionStorage.getItem('senate_keyring');
         if (!storedKeyring) {
             router.push('/dashboard/settings/keys');
             return;
         }
 
-        // Parse Keyring
         let parsedKeyring = {};
         try {
             parsedKeyring = JSON.parse(storedKeyring);
@@ -100,34 +87,10 @@ export default function ChatPage() {
             return;
         }
 
-        const savedModels = sessionStorage.getItem('senate_selected_models');
-        if (savedModels) {
-            try {
-                const parsed = JSON.parse(savedModels);
-                // Migration Check & Load
-                if (Array.isArray(parsed) && parsed.length > 0) {
-                    if (typeof parsed[0] === 'string') {
-                        router.push('/dashboard/models');
-                        return;
-                    }
-                    setSelectedModels(parsed);
-                    const initResults: Record<string, ModelResponse> = {};
-                    parsed.forEach((m: SelectedModel) => initResults[m.id] = { status: 'idle' });
-                    setResults(initResults);
-                } else {
-                    router.push('/dashboard/models');
-                }
-            } catch (e) {
-                router.push('/dashboard/models');
-            }
-        } else {
-            router.push('/dashboard/models');
-        }
-
-        // Fetch All Available Evaluators (Mixed Providers)
-        const fetchEvaluators = async () => {
+        // Fetch All Models
+        const fetchModels = async () => {
             const providers = Object.keys(parsedKeyring);
-            const allEvaluators: EvaluatorModel[] = [];
+            const models: EvaluatorModel[] = [];
 
             await Promise.all(providers.map(async (pid) => {
                 const key = (parsedKeyring as Record<string, string>)[pid];
@@ -144,20 +107,16 @@ export default function ChatPage() {
                             name: m.name,
                             providerId: pid
                         }));
-                        allEvaluators.push(...mapped);
+                        models.push(...mapped);
                     }
                 } catch (e) {
-                    console.error(`Failed to load evaluators for ${pid}`, e);
+                    console.error(`Failed to load models for ${pid}`, e);
                 }
             }));
-
-            // Dedupe if necessary? Providers usually have distinct IDs or we use full ID?
-            // Assuming IDs are distinct enough or provider contexts separate them.
-            setAvailableEvaluators(allEvaluators);
+            setAllModels(models);
         };
 
-        fetchEvaluators();
-
+        fetchModels();
     }, [router]);
 
     const handleStop = () => {
@@ -178,9 +137,13 @@ export default function ChatPage() {
     };
 
     const removePanel = (modelId: string) => {
+        // Only allow removing if we haven't locked session? 
+        // User said "No mid-chat reconfiguration". So removing panels might be restricted too.
+        // But for now, let's allow closing a panel if it errors out or something, but maybe prevent adding new ones.
+        // Or better, disable closing if session is locked.
+        if (isGlobalLoading) return;
         const newModels = selectedModels.filter(m => m.id !== modelId);
         setSelectedModels(newModels);
-        sessionStorage.setItem('senate_selected_models', JSON.stringify(newModels));
     };
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -190,7 +153,6 @@ export default function ChatPage() {
 
         if (abortControllerRef.current) handleStop();
 
-        // Reset Evaluation on new prompt
         setEvalResults(null);
         setEvalError('');
 
@@ -248,15 +210,6 @@ export default function ChatPage() {
         }
     };
 
-    const toggleEvaluator = (evaluator: EvaluatorModel) => {
-        setSelectedEvaluators(prev => {
-            const exists = prev.some(e => e.id === evaluator.id);
-            if (exists) return prev.filter(e => e.id !== evaluator.id);
-            if (prev.length >= 2) return prev; // Max 2
-            return [...prev, { id: evaluator.id, providerId: evaluator.providerId }];
-        });
-    };
-
     const handleEvaluate = async () => {
         if (selectedEvaluators.length === 0) return;
         if (isEvaluating) return;
@@ -265,7 +218,6 @@ export default function ChatPage() {
         setEvalError('');
 
         try {
-            // Build payload from VISIBLE models only
             const responsesPayload: Record<string, string> = {};
             selectedModels.forEach(m => {
                 if (results[m.id]?.status === 'success' && results[m.id].text) {
@@ -274,21 +226,27 @@ export default function ChatPage() {
             });
 
             if (Object.keys(responsesPayload).length < 2) {
-                throw new Error("Need at least 2 successful responses to evaluate.");
+                // If checking logic allows 1 model? Usually evaluation compares.
+                // Re-reading user: "evaluator votes for highest-scored...". Might work with 1 model but pointless.
+                // Assuming >= 2 reasoning models is typical.
+                if (selectedModels.length > 1) {
+                     throw new Error("Need at least 2 successful responses to evaluate.");
+                } else {
+                     // Allow single model eval? Maybe not.
+                     throw new Error("Need at least 2 models for evaluation.");
+                }
             }
 
-            // Construct payload for /api/evaluate
-            // Now accepts Keyring and Evaluator Objects
             const evaluatorPayload = selectedEvaluators.map(e => ({ id: e.id, provider: e.providerId }));
 
             const res = await fetch('http://localhost:3001/api/evaluate', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': 'Bearer senate-session' // Placeholder for middleware
+                    'Authorization': 'Bearer senate-session'
                 },
                 body: JSON.stringify({
-                    keyring,  // Pass the mixed keyring
+                    keyring,
                     responses: responsesPayload,
                     evaluators: evaluatorPayload
                 })
@@ -306,87 +264,144 @@ export default function ChatPage() {
         }
     };
 
-
     const modelsToRender = selectedModels;
-    const isReasoningComplete = selectedModels.every(m => results[m.id]?.status !== 'loading' && results[m.id]?.status !== 'idle');
+    const isReasoningComplete = selectedModels.length > 0 && selectedModels.every(m => results[m.id]?.status !== 'loading' && results[m.id]?.status !== 'idle');
     const hasEnoughResponses = modelsToRender.filter(m => results[m.id]?.status === 'success').length >= 2;
 
-    const filteredEvaluators = availableEvaluators.filter(m =>
-        m.name.toLowerCase().includes(evaluatorSearchTerm.toLowerCase()) ||
-        m.id.toLowerCase().includes(evaluatorSearchTerm.toLowerCase())
-    );
+    // -- SETUP PANEL HELPERS --
+    const toggleReasoningModel = (model: EvaluatorModel) => {
+        setSelectedModels(prev => {
+            const exists = prev.some(m => m.id === model.id);
+            if (exists) return prev.filter(m => m.id !== model.id);
+            if (prev.length >= 5) return prev;
+            return [...prev, { id: model.id, providerId: model.providerId }];
+        });
+    };
+
+    const toggleEvaluatorModel = (model: EvaluatorModel) => {
+        setSelectedEvaluators(prev => {
+            const exists = prev.some(m => m.id === model.id);
+            if (exists) return prev.filter(m => m.id !== model.id);
+            if (prev.length >= 2) return prev;
+            return [...prev, { id: model.id, providerId: model.providerId }];
+        });
+    };
+
+    const toggleSynthesisModel = (model: EvaluatorModel) => {
+        setSelectedSynthesisModel(prev => (prev?.id === model.id ? null : { id: model.id, providerId: model.providerId }));
+    };
+
+    const isSetupValid = 
+        selectedModels.length >= 1 &&
+        selectedEvaluators.length >= 1 &&
+        selectedSynthesisModel !== null;
+
+    if (!isSetupComplete) {
+        return (
+            <div className="min-h-screen bg-gray-50 dark:bg-gray-900 flex flex-col items-center justify-center p-6">
+                <div className="w-full max-w-6xl bg-white dark:bg-gray-800 rounded-2xl shadow-xl border border-gray-200 dark:border-gray-700 overflow-hidden flex flex-col max-h-[90vh]">
+                    <div className="p-6 border-b border-gray-200 dark:border-gray-700 flex justify-between items-center bg-gray-50 dark:bg-gray-900/50">
+                        <div>
+                            <h1 className="text-2xl font-bold text-gray-900 dark:text-white flex items-center">
+                                <Settings2 className="mr-2 h-6 w-6 text-indigo-600" />
+                                Session Setup
+                            </h1>
+                            <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">Configure your Council for this session.</p>
+                        </div>
+                        <button 
+                            onClick={() => setIsSetupComplete(true)}
+                            disabled={!isSetupValid}
+                            className={`px-6 py-2.5 rounded-lg font-bold text-white shadow-lg transition-all flex items-center ${isSetupValid ? 'bg-indigo-600 hover:bg-indigo-700 hover:scale-105' : 'bg-gray-300 dark:bg-gray-700 cursor-not-allowed opacity-50'}`}
+                        >
+                            <Play className="h-4 w-4 mr-2" fill="currentColor" />
+                            Start Session
+                        </button>
+                    </div>
+
+                    <div className="flex-1 overflow-hidden grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-gray-200 dark:divide-gray-700">
+                        {/* Column 1: Reasoning */}
+                        <div className="flex flex-col h-full overflow-hidden">
+                            <div className="p-4 bg-indigo-50/50 dark:bg-indigo-900/10 border-b border-indigo-100 dark:border-indigo-900/20">
+                                <h3 className="font-semibold text-indigo-900 dark:text-indigo-200 flex items-center">
+                                    <Users className="h-4 w-4 mr-2" />
+                                    Reasoning Models <span className="ml-auto text-xs bg-indigo-200 dark:bg-indigo-800 px-2 py-0.5 rounded-full">{selectedModels.length}/5</span>
+                                </h3>
+                                <p className="text-xs text-indigo-600 dark:text-indigo-400 mt-1">Generate initial responses</p>
+                            </div>
+                            <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                                {allModels.map(m => (
+                                    <div key={`reason-${m.id}`} onClick={() => toggleReasoningModel(m)} 
+                                        className={`p-3 rounded-lg border cursor-pointer transition-all ${selectedModels.some(s => s.id === m.id) ? 'bg-indigo-100 border-indigo-500 ring-1 ring-indigo-500 dark:bg-indigo-900/40' : 'bg-white border-gray-200 hover:border-indigo-300 dark:bg-gray-800 dark:border-gray-700'}`}>
+                                        <div className="font-medium text-sm truncate" title={m.name}>{m.name}</div>
+                                        <div className="text-[10px] text-gray-400 truncate">{m.id}</div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Column 2: Evaluators */}
+                        <div className="flex flex-col h-full overflow-hidden">
+                            <div className="p-4 bg-rose-50/50 dark:bg-rose-900/10 border-b border-rose-100 dark:border-rose-900/20">
+                                <h3 className="font-semibold text-rose-900 dark:text-rose-200 flex items-center">
+                                    <Gavel className="h-4 w-4 mr-2" />
+                                    Evaluator Models <span className="ml-auto text-xs bg-rose-200 dark:bg-rose-800 px-2 py-0.5 rounded-full">{selectedEvaluators.length}/2</span>
+                                </h3>
+                                <p className="text-xs text-rose-600 dark:text-rose-400 mt-1">Judge and score responses</p>
+                            </div>
+                            <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                                {allModels.map(m => (
+                                    <div key={`eval-${m.id}`} onClick={() => toggleEvaluatorModel(m)} 
+                                        className={`p-3 rounded-lg border cursor-pointer transition-all ${selectedEvaluators.some(s => s.id === m.id) ? 'bg-rose-100 border-rose-500 ring-1 ring-rose-500 dark:bg-rose-900/40' : 'bg-white border-gray-200 hover:border-rose-300 dark:bg-gray-800 dark:border-gray-700'}`}>
+                                        <div className="font-medium text-sm truncate" title={m.name}>{m.name}</div>
+                                        <div className="text-[10px] text-gray-400 truncate">{m.id}</div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+
+                        {/* Column 3: Synthesis */}
+                        <div className="flex flex-col h-full overflow-hidden">
+                            <div className="p-4 bg-emerald-50/50 dark:bg-emerald-900/10 border-b border-emerald-100 dark:border-emerald-900/20">
+                                <h3 className="font-semibold text-emerald-900 dark:text-emerald-200 flex items-center">
+                                    <FileText className="h-4 w-4 mr-2" />
+                                    Synthesis Model <span className="ml-auto text-xs bg-emerald-200 dark:bg-emerald-800 px-2 py-0.5 rounded-full">{selectedSynthesisModel ? 1 : 0}/1</span>
+                                </h3>
+                                <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-1">Combine top responses (Phase 6)</p>
+                            </div>
+                            <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                                {allModels.map(m => (
+                                    <div key={`synth-${m.id}`} onClick={() => toggleSynthesisModel(m)} 
+                                        className={`p-3 rounded-lg border cursor-pointer transition-all ${selectedSynthesisModel?.id === m.id ? 'bg-emerald-100 border-emerald-500 ring-1 ring-emerald-500 dark:bg-emerald-900/40' : 'bg-white border-gray-200 hover:border-emerald-300 dark:bg-gray-800 dark:border-gray-700'}`}>
+                                        <div className="font-medium text-sm truncate" title={m.name}>{m.name}</div>
+                                        <div className="text-[10px] text-gray-400 truncate">{m.id}</div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        );
+    }
 
     return (
         <div className="flex flex-col h-[calc(100vh-80px)] overflow-hidden">
-            {/* Toolbar for Evaluation - Only Visible when Reasoning Complete */}
+            {/* Toolbar - Modified for Fixed Judges */}
             {isReasoningComplete && (
                 <div className="bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 p-2 flex items-center justify-between z-10 shadow-sm relative">
                     <div className="flex items-center space-x-4">
-                        <span className="text-sm font-medium text-gray-500">Judges:</span>
-                        <div className="relative" ref={dropdownRef}>
-                            <button
-                                onClick={() => setShowEvaluators(!showEvaluators)}
-                                className="bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-1 rounded-md text-sm flex items-center space-x-1 border border-transparent hover:border-gray-300 transition-all"
-                            >
-                                <Gavel className="h-3 w-3 mr-1" />
-                                <span>{selectedEvaluators.length > 0 ? `${selectedEvaluators.length} Selected` : 'Select Judges'}</span>
-                                {showEvaluators ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                            </button>
-
-                            {/* Evaluator Dropdown */}
-                            {showEvaluators && (
-                                <div className="absolute top-full left-0 mt-2 w-72 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-xl rounded-lg overflow-hidden z-50 flex flex-col max-h-80">
-                                    <div className="p-2 border-b border-gray-100 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/50 sticky top-0">
-                                        <div className="relative">
-                                            <Search className="absolute left-2 top-2 h-3.5 w-3.5 text-gray-400" />
-                                            <input
-                                                type="text"
-                                                placeholder="Search judges..."
-                                                className="w-full pl-8 pr-2 py-1 text-xs rounded border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-800 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-                                                value={evaluatorSearchTerm}
-                                                onChange={(e) => setEvaluatorSearchTerm(e.target.value)}
-                                                autoFocus
-                                            />
-                                        </div>
-                                    </div>
-                                    <div className="overflow-y-auto flex-1 p-1">
-                                        {availableEvaluators.length === 0 ? (
-                                            <div className="p-4 text-center text-xs text-gray-400">Loading evaluators...</div>
-                                        ) : filteredEvaluators.length === 0 ? (
-                                            <div className="p-4 text-center text-xs text-gray-400">No matching judges found</div>
-                                        ) : (
-                                            filteredEvaluators.map(m => {
-                                                const isSelected = selectedEvaluators.some(e => e.id === m.id);
-                                                return (
-                                                    <div
-                                                        key={m.id}
-                                                        onClick={() => toggleEvaluator(m)}
-                                                        className={`p-2 rounded text-sm cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-700 flex items-center justify-between group transition-colors ${isSelected ? 'bg-indigo-50 dark:bg-indigo-900/30' : ''}`}
-                                                    >
-                                                        <div className="flex flex-col min-w-0 pr-2">
-                                                            <span className="truncate font-medium text-gray-700 dark:text-gray-200" title={m.name}>{m.name}</span>
-                                                            <span className="truncate text-[10px] text-gray-400 font-mono">{m.providerId} :: {m.id.split('/').pop()}</span>
-                                                        </div>
-                                                        {isSelected && <CheckCircle2 className="h-4 w-4 text-indigo-600 shrink-0" />}
-                                                    </div>
-                                                )
-                                            })
-                                        )}
-                                    </div>
-                                    <div className="p-2 border-t border-gray-100 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/30 text-[10px] text-gray-400 text-center">
-                                        Select up to 2 impartial judges
-                                    </div>
-                                </div>
-                            )}
+                        <div className="flex items-center space-x-2 text-sm text-gray-400">
+                             <Gavel className="h-3 w-3" />
+                             <span>{selectedEvaluators.length} Judges Active</span>
                         </div>
 
                         <button
                             onClick={handleEvaluate}
-                            disabled={!isReasoningComplete || !hasEnoughResponses || selectedEvaluators.length === 0 || isEvaluating || !!evalResults}
+                            disabled={!isReasoningComplete || !hasEnoughResponses || isEvaluating || !!evalResults}
                             className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white px-4 py-1.5 rounded-md text-sm font-medium flex items-center transition-all shadow-sm"
                         >
                             {isEvaluating ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-2" /> : <Scale className="h-3.5 w-3.5 mr-2" />}
-                            Evaluate Responses
+                            Run Council Vote
                         </button>
 
                         {evalError && <span className="text-xs text-red-500 font-medium bg-red-50 px-2 py-1 rounded border border-red-100">{evalError}</span>}
@@ -396,7 +411,7 @@ export default function ChatPage() {
                         <div className="flex items-center space-x-4 animate-in fade-in slide-in-from-right-4 duration-500">
                             <div className="text-xs font-bold text-green-700 dark:text-green-400 flex items-center bg-green-50 dark:bg-green-900/20 px-3 py-1.5 rounded-full border border-green-200 dark:border-green-800 shadow-sm">
                                 <Trophy className="h-3.5 w-3.5 mr-1.5 text-yellow-500" />
-                                Winner: Alias {evalResults.final.winner}
+                                Winner: Alias {evalResults.final.winner} ({evalResults.final.votes[evalResults.final.winner]} votes)
                             </div>
                         </div>
                     )}
@@ -408,9 +423,11 @@ export default function ChatPage() {
                     <PanelGroup className="h-full w-full">
                         {modelsToRender.map((model, index) => {
                             const modelId = model.id;
-                            // Find Alias
                             const aliasIndex = responseOrder.indexOf(modelId);
                             const alias = evalResults ? Object.keys(evalResults.aliasMap).find(key => evalResults.aliasMap[key] === modelId) : (aliasIndex >= 0 ? String.fromCharCode(65 + aliasIndex) : '?');
+                            
+                            const voteCount = evalResults?.final.votes[alias!] || 0;
+                            const isWinner = evalResults?.final.winner === alias;
 
                             return (
                                 <div key={modelId} style={{ display: 'contents' }}>
@@ -425,27 +442,31 @@ export default function ChatPage() {
                                                     {results[modelId]?.status === 'success' && <CheckCircle2 className="h-3 w-3 text-emerald-500" />}
                                                     {results[modelId]?.status === 'error' && <AlertOctagon className="h-3 w-3 text-rose-500" />}
                                                 </div>
-                                                <button onClick={() => removePanel(modelId)} className="text-gray-300 hover:text-rose-500 p-1 rounded-md hover:bg-rose-50 dark:hover:bg-rose-900/20 transition-colors">
-                                                    <X className="h-3 w-3" />
-                                                </button>
+                                                {/* No close button in this mode? "No mid-chat reconfiguration" */}
+                                                {!isGlobalLoading && (
+                                                    <button onClick={() => removePanel(modelId)} className="text-gray-300 hover:text-rose-500 p-1 rounded-md hover:bg-rose-50 dark:hover:bg-rose-900/20 transition-colors">
+                                                        <X className="h-3 w-3" />
+                                                    </button>
+                                                )}
                                             </div>
 
-                                            {/* Evaluation Result Header Status Bar */}
                                             {evalResults && alias && (
                                                 <div className="px-3 pb-2 flex flex-wrap gap-2 items-center text-[10px] animate-in slide-in-from-top-1">
                                                     <div className="bg-gray-800 text-white font-bold tracking-wider px-1.5 py-0.5 rounded border border-gray-600">
                                                         ALIAS {alias}
                                                     </div>
-                                                    {evalResults.final.winner === alias && (
+                                                    {isWinner && (
                                                         <div className="bg-yellow-400 text-yellow-950 font-bold px-1.5 py-0.5 rounded flex items-center border border-yellow-500/50">
                                                             <Trophy className="h-3 w-3 mr-1" /> WINNER
                                                         </div>
                                                     )}
-                                                    {evalResults.final.top2.includes(alias) && evalResults.final.winner !== alias && (
-                                                        <div className="bg-blue-100 text-blue-800 font-bold px-1.5 py-0.5 rounded border border-blue-200">
-                                                            Top 2
-                                                        </div>
-                                                    )}
+                                                    
+                                                    {/* Vote Count Badge */}
+                                                    <div className={`font-bold px-1.5 py-0.5 rounded border flex items-center ${isWinner ? 'bg-indigo-100 text-indigo-800 border-indigo-200' : 'bg-gray-100 text-gray-600 border-gray-200'}`}>
+                                                        <Vote className="h-3 w-3 mr-1" />
+                                                        {voteCount} Votes
+                                                    </div>
+
                                                     <div className="bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 font-bold px-1.5 py-0.5 rounded border border-gray-200 dark:border-gray-600 font-mono">
                                                         Score: {evalResults.final.scores[alias]}
                                                     </div>
@@ -491,28 +512,20 @@ export default function ChatPage() {
                         })}
                     </PanelGroup>
                 ) : (
-                    <div className="flex flex-col items-center justify-center h-full text-gray-400 p-8 text-center bg-gray-50/50 dark:bg-gray-900/50">
-                        <div className="bg-white dark:bg-gray-800 p-8 rounded-2xl shadow-sm border border-gray-100 dark:border-gray-800 max-w-md">
-                            <Maximize2 className="h-12 w-12 mb-4 text-indigo-100 dark:text-indigo-900/30 mx-auto" />
-                            <h3 className="text-lg font-medium text-gray-900 dark:text-white mb-2">No Models Selected</h3>
-                            <p className="text-sm text-gray-500 dark:text-gray-400 mb-6">Select up to 5 reasoning models to begin your consensus session.</p>
-                            <button onClick={() => router.push('/dashboard/models')} className="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-2 rounded-lg text-sm font-medium transition-colors shadow-sm w-full">
-                                Configure Models
-                            </button>
-                        </div>
-                    </div>
+                    // Fallback should not happen if setup logic is correct, but just in case
+                     <div className="flex items-center justify-center h-full text-gray-400">Please complete setup</div>
                 )}
             </div>
 
             <div className="border-t border-gray-200 bg-white p-4 dark:border-gray-800 dark:bg-gray-900 z-30 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.05)]">
                 <form onSubmit={handleSubmit} className="relative max-w-4xl mx-auto">
                     <textarea
-                        className="block w-full resize-none rounded-xl border-0 bg-gray-50 py-3 pl-4 pr-12 text-gray-900 shadow-inner ring-1 ring-inset ring-gray-200 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6 dark:bg-gray-800 dark:text-white dark:ring-gray-700 transition-shadow"
+                        className="block w-full resize-none rounded-xl border-0 bg-gray-50 py-3 pl-4 pr-12 text-gray-900 shadow-inner ring-1 ring-inset ring-gray-200 placeholder:text-gray-400 focus:ring-2 focus:ring-inset focus:ring-indigo-600 sm:text-sm sm:leading-6 dark:bg-gray-800 dark:text-white dark:ring-gray-700 transition-shadow disabled:opacity-50 disabled:cursor-not-allowed"
                         placeholder={`Ask the council (${selectedModels.length} models)...`}
                         rows={3}
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
-                        onKeyDown={(e) => {
+                         onKeyDown={(e) => {
                             if (e.key === 'Enter' && !e.shiftKey) {
                                 e.preventDefault();
                                 handleSubmit(e);

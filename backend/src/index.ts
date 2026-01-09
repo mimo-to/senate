@@ -7,6 +7,7 @@ import { requestLogger, validateChatRequest, validateEvaluateRequest, rateLimite
 import { ApiError, MultiChatResponse, ModelResponse, ErrorCode, EvaluatorResult } from './types';
 import crypto from 'crypto';
 import { getProvider } from './providers';
+import { aggregateVotes } from './council/voteAggregator';
 
 dotenv.config();
 
@@ -221,29 +222,12 @@ Constraints:
 
     const evaluatorResults = await Promise.all(promises);
 
-    // Aggregation Logic (Same as before)
-    const validResults = evaluatorResults.filter((r: EvaluatorResult) => r.status === 'valid');
-    const finalScores: Record<string, number> = {};
-    Object.keys(aliasMap).forEach(a => finalScores[a] = 0);
-
-    if (validResults.length > 0) {
-      validResults.forEach(r => {
-        Object.keys(r.scores!).forEach(a => finalScores[a] += r.scores![a]);
-      });
-      Object.keys(finalScores).forEach(a => {
-        finalScores[a] = Number((finalScores[a] / validResults.length).toFixed(2));
-      });
-    }
-
-    const sortedAliases = Object.keys(finalScores).sort((a, b) => {
-      const diff = finalScores[b] - finalScores[a];
-      if (Math.abs(diff) > 0.01) return diff;
-      return a.localeCompare(b);
-    });
+    // Phase 5: Voting Aggregation
+    const aggregation = aggregateVotes(evaluatorResults, aliasMap);
 
     res.json({
       perEvaluator: evaluatorResults.reduce((acc: any, curr) => ({ ...acc, [curr.id]: curr }), {}),
-      final: { scores: finalScores, top2: sortedAliases.slice(0, 2), winner: sortedAliases[0] },
+      final: aggregation,
       aliasMap
     });
 

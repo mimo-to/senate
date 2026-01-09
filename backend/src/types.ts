@@ -67,6 +67,8 @@ export interface EvaluateResponse {
     perEvaluator: Record<string, EvaluatorResult>;
     final: {
         scores: Record<string, number>;
+        votes: Record<string, number>; // Alias -> Vote Count
+        ranking: string[]; // Aliases ordered by rank
         top2: string[];
         winner: string;
     };
